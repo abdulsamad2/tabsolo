@@ -9,12 +9,17 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const { execFileSync } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-e2e-'));
 const outDir = process.env.E2E_OUT ?? userData;
 app.setPath('userData', userData);
+// The stand-in Ticketmaster below is served with a certificate made for this run.
+app.commandLine.appendSwitch('ignore-certificate-errors');
 
 /** Every authenticated request the proxy served: which session username, and which visitor cookie it carried. */
 const requests = [];
@@ -50,9 +55,65 @@ const proxy = http.createServer((req, res) => {
     'content-type': 'text/html',
     ...(cookie ? {} : { 'set-cookie': `visitor=${crypto.randomUUID().slice(0, 8)}; Path=/` }),
   });
-  const page = req.url.endsWith('/checkout') ? CHECKOUT_FORM : req.url.endsWith('/login') ? LOGIN_FORM : req.url.endsWith('/signin') ? SIGNIN_FORM : null;
+  const page = req.url.endsWith('/checkout') ? CHECKOUT_FORM : req.url.endsWith('/login') ? LOGIN_FORM : req.url.endsWith('/signin') ? SIGNIN_FORM : req.url.endsWith('/otp') ? OTP_FORM : null;
   res.end(page ? page.replace('{user}', user) : `<title>${user}</title><input id="field" autofocus><script>window.firstZone = Intl.DateTimeFormat().resolvedOptions().timeZone</script>`);
 });
+
+// https://… goes to the stand-in Ticketmaster: seat prices only run on its real https addresses.
+let seatMapPort = 0;
+proxy.on('connect', (req, socket) => {
+  const upstream = net.connect(seatMapPort, '127.0.0.1', () => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.pipe(upstream).pipe(socket);
+  });
+  upstream.on('error', () => socket.destroy());
+  socket.on('error', () => upstream.destroy());
+});
+
+// A seat map shaped like Ticketmaster's: resale prices arrive as a "facets" response, standard prices
+// are held in the page's React state (faked here on the first section).
+const SEAT_MAP = `<title>seats</title><svg width="300" height="100">
+  <path data-component="svg__section" data-section-id="s_1" data-section-name="101" d="M0 0h100v100H0z"/>
+  <path data-component="svg__section" data-section-id="s_2:102" d="M100 0h100v100H100z"/>
+  <circle data-component="svg__seat" data-id="AAB" data-statuses="is-available" cx="10" cy="10" r="4"/>
+  <circle data-component="svg__seat" data-id="AAC" data-statuses="is-available" cx="20" cy="10" r="4"/>
+  <circle data-component="svg__seat" data-id="SOLD" data-statuses="is-sold" cx="30" cy="10" r="4"/>
+  <circle data-component="svg__seat" data-id="STD" data-statuses="is-available" cx="110" cy="10" r="4"/>
+</svg><button id="accept">Accept &amp; Continue</button><script>
+  // As on the real site: resale seats are only drawn once the resale notice is accepted.
+  document.querySelector('#accept').onclick = () => {
+    const seat = document.querySelector('circle').cloneNode();
+    Object.assign(seat.dataset, { id: 'AAD', tsPrice: '' });
+    seat.removeAttribute('style');
+    seat.setAttribute('cx', 40);
+    document.querySelector('svg').append(seat);
+  };
+  const prices = [{ displayPrice: 30000 }];
+  document.querySelector('path')['__reactFiber$e2e'] = { type() {}, memoizedState: { next: null, memoizedState: {
+    places: [{ placeId: 'STD', isAvailable: true, offers: [{ prices }] }], sections: [{ name: '102', offers: [{ prices }] }],
+  } } };
+  fetch('/api/ismds/event/1/facets?show=places').then(() => fetch('/avsc/events/1/availability'));
+</script>`;
+const SEAT_FACETS = {
+  facets: [
+    { available: true, offers: ['o1'], shapes: ['s_1'], places: ['AA[B,C,D]'] },
+    { available: true, offers: ['o2'], shapes: [], places: ['SOLD'] },
+  ],
+  _embedded: { offer: [{ offerId: 'o1', totalPrice: 50 }, { offerId: 'o2', totalPrice: 100 }] },
+};
+function seatMapServer() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-e2e-cert-'));
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=e2e.ticketmaster.com',
+    '-keyout', path.join(dir, 'key.pem'), '-out', path.join(dir, 'cert.pem')], { stdio: 'ignore' });
+  return https.createServer({ key: fs.readFileSync(path.join(dir, 'key.pem')), cert: fs.readFileSync(path.join(dir, 'cert.pem')) }, (req, res) => {
+    if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(SEAT_FACETS));
+    if (req.url.includes('/availability')) return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from([1, 2, 3]));
+    res.writeHead(200, { 'content-type': 'text/html' }).end(SEAT_MAP);
+  });
+}
+
+// A stand-in for TextChest's inbox (TABSOLO_TEXTCHEST_URL): one message that has just arrived.
+const textChestRequests = [];
 
 const users = () => new Set(requests.map((r) => r.user));
 /** Which proxy session fetched each site icon. */
@@ -70,6 +131,10 @@ const SYNC_ORDERS = Array.from({ length: 120 }, (_, i) => ({
 }));
 const syncServer = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://sync.test');
+  if (url.pathname === '/sms') {
+    textChestRequests.push({ number: url.searchParams.get('number'), auth: req.headers.authorization });
+    return res.end(JSON.stringify([{ msg: 'Your verification code is 482913', ts: Date.now(), from: '22395' }]));
+  }
   syncRequests.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), company: req.headers['x-company-id'], token: req.headers['x-api-token'] });
   res.setHeader('content-type', 'application/json');
   if (req.headers['x-company-id'] !== '4242' || req.headers['x-api-token'] !== 'sync-test-token') {
@@ -99,6 +164,8 @@ const SIGNIN_FORM = `<title>{user}</title><div style="height:1500px"></div>
     addEventListener('mousemove', (e) => { if (e.isTrusted) window.moves++; });
     document.querySelector('button').addEventListener('click', (e) => clicks.push({ trusted: e.isTrusted, x: e.clientX, y: e.clientY }));
   </script>`;
+
+const OTP_FORM = '<title>{user}</title><form><input name="code" autocomplete="one-time-code"></form>';
 
 const CHECKOUT_FORM = `<title>{user}</title><form>
   <input type="email" name="email">
@@ -136,6 +203,10 @@ proxy.listen(0, '127.0.0.1', async () => {
   }));
   await new Promise((resolve) => syncServer.listen(0, '127.0.0.1', resolve));
   process.env.TABSOLO_SYNC_URL = `http://127.0.0.1:${syncServer.address().port}`;
+  process.env.TABSOLO_TEXTCHEST_URL = `${process.env.TABSOLO_SYNC_URL}/sms`;
+  const seatMap = seatMapServer();
+  await new Promise((resolve) => seatMap.listen(0, '127.0.0.1', resolve));
+  seatMapPort = seatMap.address().port;
   process.env.TABSOLO_TZ_LOOKUP_URL = 'http://tz-lookup.test/json';
   process.env.TABSOLO_CLOCK_LOG = path.join(userData, 'clock.log');
   // Blank (but set) so a developer's .env.local credentials aren't loaded into this run.
@@ -302,6 +373,7 @@ app.whenReady().then(async () => {
       Object.assign(f.name, { value: 'Cara Diaz' });
       Object.assign(f.email, { value: 'cara@example.com' });
       Object.assign(f.password, { value: 'S3cret!pass' });
+      Object.assign(f.smsNumber, { value: '804 555 0100' });
       Object.assign(f.cardNumber, { value: '4242 4242 4242 4242' });
       Object.assign(f.cardMonth, { value: '7' });
       Object.assign(f.cardYear, { value: '2029' });
@@ -343,6 +415,72 @@ app.whenReady().then(async () => {
     results.copySecret = await ui(`window.fleet.invoke('copySecret', undefined, 'password')`);
     assert.deepEqual(results.copySecret, { ok: true });
     assert.deepEqual(await ui(`window.fleet.invoke('copySecret', undefined, 'bogus')`), { error: 'Unknown field bogus.' });
+
+    // A copied card number pastes into a payment field and nowhere else; a copied password into neither.
+    const openIn = async (wc, url) => {
+      await run('navigate', url);
+      await waitFor(() => wc.getURL() === url && !wc.isLoading(), url);
+    };
+    const pasteInto = async (wc, selector) => {
+      const field = `document.querySelector(${JSON.stringify(selector)})`;
+      await wc.executeJavaScript(`${field}.value = ''; ${field}.focus()`);
+      wc.focus();
+      wc.paste();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return wc.executeJavaScript(`${field}.value`);
+    };
+    await openIn(loginTab, 'http://fleet-e2e.example/checkout');
+    assert.deepEqual(await ui(`window.fleet.invoke('copySecret', undefined, 'card.0.number')`), { ok: true });
+    results.paste = {
+      cardIntoEmail: await pasteInto(loginTab, '[name="email"]'),
+      cardIntoCity: await pasteInto(loginTab, '[name="city"]'),
+      cardIntoCard: await pasteInto(loginTab, '[autocomplete="cc-number"]'),
+    };
+    await ui(`window.fleet.invoke('copySecret', undefined, 'password')`);
+    results.paste.passwordIntoCard = await pasteInto(loginTab, '[autocomplete="cc-number"]');
+    assert.deepEqual(results.paste, { cardIntoEmail: '', cardIntoCity: '', cardIntoCard: '4242424242424242', passwordIntoCard: '' });
+
+    // SMS codes: with only a number on the profile nothing is watched; once the shared key is saved in
+    // Settings, a page asking for a code gets it filled in without a click.
+    assert.equal(textChestRequests.length, 0, 'no inbox is read without a key');
+    assert.deepEqual(await ui('window.fleet.getTextChest()'), { hasKey: false });
+    await ui(`document.querySelector('#settings-open').click()`);
+    await ui(`(() => { const form = document.querySelector('#textchest-form'); form.elements.key.value = 'tc-e2e-key'; form.requestSubmit(); })()`);
+    await waitFor(() => ui(`!document.querySelector('#textchest-clear').hidden`), 'the key saved from Settings');
+    assert.deepEqual(await ui('window.fleet.getTextChest()'), { hasKey: true });
+    assert.equal(await ui(`document.querySelector('#textchest-form').elements.key.value`), '', 'the typed key is not left in the form');
+    await ui(`document.querySelector('#settings-close').click()`);
+    assert.ok(!fs.readFileSync(path.join(userData, 'textchest.json'), 'utf8').includes('tc-e2e-key'), 'the TextChest key is encrypted on disk');
+    await openIn(loginTab, 'http://fleet-e2e.example/otp');
+    results.autoOTP = await waitFor(() => loginTab.executeJavaScript(`document.querySelector('[name="code"]').value`), 'the code filled in by itself');
+    assert.equal(results.autoOTP, '482913');
+    assert.deepEqual(textChestRequests[0], { number: '18045550100', auth: `Basic ${Buffer.from('tc-e2e-key:').toString('base64')}` });
+
+    // Seat prices: available seats take our colour for their price, sold seats are left alone.
+    await openIn(loginTab, 'https://e2e.ticketmaster.com/event/1');
+    const seatColours = () => loginTab.executeJavaScript(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
+    results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
+    const green = ['#1a9850', 'rgb(26, 152, 80)'];
+    const red = ['#d73027', 'rgb(215, 48, 39)'];
+    assert.deepEqual(results.seats, { s_1: green, 's_2:102': red, AAB: green, AAC: green, SOLD: ['', 'rgb(0, 0, 0)'], STD: red });
+    results.seatLegend = await loginTab.executeJavaScript(`document.querySelector('#__ts-seat-prices').innerText`);
+    assert.match(results.seatLegend, /\$50[\s\S]*\$100[\s\S]*\$300/);
+    assert.deepEqual(await loginTab.executeJavaScript(`Object.keys(window).filter((key) => key.startsWith('__ts'))`), [], 'the page cannot see the price list');
+    // Seats drawn later (resale, after its notice is accepted) are coloured too; a seat that sells loses its colour.
+    await loginTab.executeJavaScript(`document.querySelector('#accept').click(); document.querySelector('[data-id="AAC"]').dataset.statuses = 'is-sold'`);
+    results.seatsLater = await waitFor(async () => { const seen = await seatColours(); return seen.AAD?.[0] && !seen.AAC[0] && { AAD: seen.AAD, AAC: seen.AAC }; }, 'later seats coloured');
+    assert.deepEqual(results.seatsLater, { AAD: green, AAC: ['', 'rgb(0, 0, 0)'] });
+
+    // Removing the key in Settings stops the automatic codes.
+    await ui(`document.querySelector('#settings-open').click()`);
+    await ui(`document.querySelector('#textchest-clear').click()`);
+    await waitFor(async () => !(await ui('window.fleet.getTextChest()')).hasKey, 'the key removed from Settings');
+    await ui(`document.querySelector('#settings-close').click()`);
+    const inboxReads = textChestRequests.length;
+    await openIn(loginTab, 'http://fleet-e2e.example/otp');
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    assert.equal(textChestRequests.length, inboxReads, 'no inbox is read once the key is removed');
+    assert.equal(await loginTab.executeJavaScript(`document.querySelector('[name="code"]').value`), '');
 
     await ui(`document.querySelector('#profile-details [data-action="menu"]').click()`);
     await ui(`document.querySelector('#profile-menu button[data-action="edit"]').click()`);

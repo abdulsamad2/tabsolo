@@ -36,13 +36,16 @@ const { createOrderStatusStore } = require('./orderStatus');
 const { checkAll: checkAllAccounts } = require('./accountHealth');
 const { ACTIONS, DEFAULT_BY_ID, resolveAccelerators } = require('./shortcuts');
 const { buildSeatMatchScript } = require('./seat-match-script');
+const { newPrices, addFacets, addStandard, STANDARD_PRICE_READER, buildSeatPriceScript } = require('./seat-prices');
 const { buildRecorderScript } = require('./recorder-script');
 const { buildReplayerScript } = require('./replayer-script');
 const playbooksStore = require('./playbooks');
 const { createLicenseClient } = require('./license/license');
 const { createTelemetryClient, instrumentIpc } = require('./license/telemetry');
 const { withoutSecrets, mergeImported, decodeTextFile, parseProfilesCSV, buildProfile, publicProfile, planAssignments, buildAutofillScript, buildSubmitScript, buildInputStepScript, buildCardDigitsScript, chooseShownCard, profilesToCSV } = require('./profiles');
-const { resolveForTab } = require('./resolvers');
+const { resolveForTab: resolveWithProfile } = require('./resolvers');
+// Every lookup of a code or password goes through here, so the Settings key applies to all of them.
+const resolveForTab = (profile, ...rest) => resolveWithProfile(withSharedOTPKey(profile), ...rest);
 
 // Before any handler is registered, so every one is covered.
 instrumentIpc(ipcMain, () => telemetryClient);
@@ -180,6 +183,39 @@ const profileSessions = new Map();
 // Each user enters their own Company ID + API token in Settings; the token is encrypted with the OS
 // keychain and never sent to the window. SEATSCOUTS_COMPANY_ID / SEATSCOUTS_API_TOKEN (e.g. from
 // .env.local) are a development fallback — .env.local is not packaged into release builds.
+// ---------- SMS codes: one TextChest API key for every account (Settings) ----------
+//
+// An account then only needs its SMS Number (typed in, or the "SMS Number" column of the CSV / Google
+// Sheet). A key saved on the account itself still wins.
+let sharedTextChestKey = '';
+
+async function loadTextChestKey() {
+  try {
+    const stored = JSON.parse(fs.readFileSync(dataPath('textchest.json'), 'utf8'));
+    sharedTextChestKey = stored.key ? (await safeStorage.decryptStringAsync(Buffer.from(stored.key, 'base64'))).result : '';
+  } catch {
+    sharedTextChestKey = '';
+  }
+}
+
+/** Body: { key } to save, { clear: true } to remove. */
+async function saveTextChestKey(input) {
+  if (input?.clear) sharedTextChestKey = '';
+  else if (typeof input?.key === 'string' && input.key.trim()) sharedTextChestKey = input.key.trim();
+  else return { hasKey: Boolean(sharedTextChestKey), error: 'Paste your TextChest API key first.' };
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+    return { hasKey: Boolean(sharedTextChestKey), warning: 'Your system keychain is unavailable, so the key is kept only until TabSolo quits.' };
+  }
+  writeData('textchest.json', { key: sharedTextChestKey ? (await safeStorage.encryptStringAsync(sharedTextChestKey)).toString('base64') : '' });
+  return { hasKey: Boolean(sharedTextChestKey) };
+}
+
+/** The profile as the code lookups should see it: with the Settings key when it has a number but no key of its own. */
+function withSharedOTPKey(profile) {
+  return profile && !profile.textChestKey && sharedTextChestKey && profile.smsNumber
+    ? { ...profile, textChestKey: sharedTextChestKey } : profile;
+}
+
 let syncCredentials = null; // { companyId, apiToken } from Settings
 
 async function loadSyncCredentials() {
@@ -1209,6 +1245,12 @@ async function promptWatchPattern(tab) {
   win.webContents.send('prompt-watch', { tabId: tab.id, current });
 }
 
+const TICKETMASTER = /^https:\/\/([a-z0-9-]+\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\//i;
+const SEAT_FACETS = /^https:\/\/[a-z0-9.-]+\.ticketmaster\.[a-z.]+\/api\/ismds\/event\/[^/]+\/facets\?/i;
+// Ticketmaster's standard-sale availability; the body is binary, the page decodes it.
+const SEAT_STANDARD = /^https:\/\/[a-z0-9.-]+\.ticketmaster\.[a-z.]+\/avsc\/events\/[^/]+\/availability/i;
+const SEAT_WORLD = 7302; // an isolated world, as for human input: page scripts can't see the price list
+
 function maybeInjectSeatMatcher(tab, url) {
   const payload = tabOrderPayload.get(tab);
   if (!payload || !url) return;
@@ -1312,6 +1354,39 @@ function createView(tab) {
     // about:blank is only the document the timezone override needs before the real page.
     if (details.url !== 'about:blank') reapplyPageClock(tab);
   });
+  // Seat prices (Settings → Browsing): Ticketmaster's own availability data is read as it arrives, through
+  // the debugger the page clock already uses, so the page makes no extra request and sees no hook.
+  contents.on('did-start-navigation', (details) => {
+    if (!current() || !details.isMainFrame || details.isSameDocument) return;
+    tab.seatPrices = { ...newPrices(), requests: new Set() };
+    if (!settings.seatPrices || !TICKETMASTER.test(details.url) || !attachPageDebugger(contents)) return;
+    contents.debugger.sendCommand('Network.enable').catch(() => {});
+  });
+  contents.debugger.on('message', async (_event, method, params) => {
+    const prices = tab.seatPrices;
+    if (!current() || !prices || !settings.seatPrices) return;
+    if (method === 'Network.responseReceived' && params.type !== 'Preflight' && (SEAT_FACETS.test(params.response.url) || SEAT_STANDARD.test(params.response.url))) {
+      prices.requests.add(params.requestId);
+      prices.standard ||= SEAT_STANDARD.test(params.response.url);
+    }
+    if (method !== 'Network.loadingFinished' || !prices.requests.delete(params.requestId)) return;
+    const paint = () => {
+      const script = buildSeatPriceScript(prices);
+      if (script && tab.seatPrices === prices) return contents.executeJavaScriptInIsolatedWorld(SEAT_WORLD, [{ code: script }]);
+    };
+    try {
+      const { body, base64Encoded } = await contents.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+      const text = base64Encoded ? Buffer.from(body, 'base64').toString() : body;
+      if (text.startsWith('{')) { addFacets(prices, JSON.parse(text)); await paint(); }
+    } catch {} // the page moved on, or the response wasn't the data expected
+    // Standard-sale prices are binary: read them from the page once it has taken this response in.
+    if (!prices.standard) return;
+    for (const wait of [1500, 4000]) {
+      await sleep(wait);
+      if (tab.seatPrices !== prices || contents.isDestroyed()) return;
+      try { addStandard(prices, await answered(contents.mainFrame.executeJavaScript(STANDARD_PRICE_READER))); await paint(); } catch {}
+    }
+  });
   contents.debugger.on('detach', () => {
     if (!current() || contents.isDestroyed() || contents.isDevToolsOpened()) return;
     setTimeout(() => current() && reapplyPageClock(tab), 50);
@@ -1338,7 +1413,9 @@ function createView(tab) {
     maybeInjectSeatMatcher(tab, url);
     if (recordingActive) injectRecorderInto(tab);
     checkWatchPattern(tab, url);
+    maybeAutoOTP(tab);
   });
+  contents.on('did-stop-loading', () => { if (current()) maybeAutoOTP(tab); });
   contents.on('did-start-loading', () => {
     if (!current()) return;
     tab.error = null;
@@ -2285,17 +2362,23 @@ async function diagnoseSync(tab) {
 const CLIP_PREFIX = 'TF~';
 const clipboardKey = randomBytes(32);
 
-function encryptForClipboard(plain) {
+// What a copied value may be pasted into. A card number pasted into a search box would sit there in
+// plain sight, so card details only go into payment fields and passwords only into password fields.
+// 'any' (one-time codes) pastes anywhere. Not a vault: a real card-number box still shows what it holds.
+const PASTE_INTO = { card: ['card', 'password'], password: ['password'], any: ['card', 'password', 'other'] };
+
+function encryptForClipboard(plain, kind = 'any') {
   const text = String(plain ?? '');
   if (!text) return '';
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', clipboardKey, iv);
-  const ct = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+  const ct = Buffer.concat([cipher.update(`${kind}\n${text}`, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return CLIP_PREFIX + Buffer.concat([iv, tag, ct]).toString('base64');
 }
 
-function decryptFromClipboardToken(token) {
+/** `field` is the kind of box being pasted into: 'card', 'password' or 'other'. */
+function decryptFromClipboardToken(token, field) {
   if (typeof token !== 'string' || !token.startsWith(CLIP_PREFIX)) return null;
   try {
     const buf = Buffer.from(token.slice(CLIP_PREFIX.length), 'base64');
@@ -2305,8 +2388,9 @@ function decryptFromClipboardToken(token) {
     const ct = buf.subarray(28);
     const decipher = createDecipheriv('aes-256-gcm', clipboardKey, iv);
     decipher.setAuthTag(tag);
-    const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
-    return pt.toString('utf8');
+    const pt = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+    const split = pt.indexOf('\n');
+    return PASTE_INTO[pt.slice(0, split)]?.includes(field) ? pt.slice(split + 1) : null;
   } catch {
     return null;
   }
@@ -2335,15 +2419,15 @@ async function copySecret(tab, field) {
     return { error: `Unknown field ${key}.` };
   }
   if (!value) return { error: 'Nothing saved for that field.' };
-  clipboard.writeText(encryptForClipboard(value));
+  clipboard.writeText(encryptForClipboard(value, key.startsWith('card.') ? 'card' : 'password'));
   return { ok: true };
 }
 
-ipcMain.handle('clipboard:decrypt', (_event, token) => decryptFromClipboardToken(token));
-ipcMain.on('clipboard:decrypt-sync', (event, token) => {
+ipcMain.handle('clipboard:decrypt', (_event, token, field) => decryptFromClipboardToken(token, field));
+ipcMain.on('clipboard:decrypt-sync', (event, token, field) => {
   // The paste event handler is synchronous — it needs the plaintext inside the same JS turn to
   // swap it into the field. ipcRenderer.sendSync is the only option; keep this path cheap.
-  event.returnValue = decryptFromClipboardToken(token) ?? '';
+  event.returnValue = decryptFromClipboardToken(token, field) ?? '';
 });
 
 /** Fetches the latest OTP for the tab's profile (via Jancy resolver or the simpler OTP URL) and copies it. */
@@ -2407,11 +2491,31 @@ async function insertOTP(tab, code) {
  * polling every 4s for up to 2 minutes. A non-timestamped source (OTP URL) does a single fill now.
  * Idempotent per tab; cleared on tab close.
  */
+/** A code source that says when each code arrived (TextChest), so an old code is never mistaken for a new one. */
+const hasTimedOTP = (profile) => Boolean(withSharedOTPKey(profile).textChestKey)
+  || (profile.resolvers ?? []).some((c) => c.entries.some((e) => e.field === 'smscode' && (e.resolver === 'textchest' || e.resolver === 'textchest-async')));
+
+/**
+ * A page asking for a one-time code starts the watch by itself, so the code fills in without a click.
+ * Once per page address; Auto login runs its own wait for the code.
+ * shortcut: checked when a page loads or changes address, so a code box that appears later on the same
+ * page is missed (the OTP button still works); watch the page itself if sites do that.
+ */
+async function maybeAutoOTP(tab) {
+  await sleep(1500); // let the page draw its form
+  if (!tabs.includes(tab) || tab.view.webContents.isDestroyed()) return;
+  const profile = findProfile(tab.profileId);
+  const url = tab.view.webContents.getURL();
+  if (!profile || tab.loggingIn || otpWatchers.has(tab.id) || tab.otpAskedOn === url || !hasTimedOTP(profile)) return;
+  if (!(await pageHasOTPField(tab)) || tab.otpAskedOn === url) return;
+  tab.otpAskedOn = url;
+  watchAndInsertOTP(tab).catch(() => {});
+}
+
 async function watchAndInsertOTP(tab) {
   const profile = findProfile(tab.profileId);
   if (!profile) return { error: 'Assign a profile to this tab first.' };
-  const hasTextChest = Boolean(profile.textChestKey)
-    || (profile.resolvers ?? []).some((c) => c.entries.some((e) => e.field === 'smscode' && (e.resolver === 'textchest' || e.resolver === 'textchest-async')));
+  const hasTextChest = hasTimedOTP(profile);
   stopOTPWatch(tab.id);
 
   if (!hasTextChest) {
@@ -2529,8 +2633,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Autofill and the bulk shortcuts used to set field values and call button.click() from a script. A
 // site sees that as untrusted events with no key presses and no pointer, on pages that are hidden, on
 // every selected tab in the same millisecond: exactly what bot detection looks for. So the top page is
-// driven with real mouse and keyboard input through Chromium, one tab at a time and shown while it
-// works, with a person's uneven pace.
+// driven with real mouse clicks through Chromium and each value goes in the way a paste does, one tab
+// at a time and shown while it works, with a person's uneven pace.
 
 const between = (min, max) => min + Math.random() * (max - min);
 // An isolated world: the lists of fields to type into live there, where page scripts can't see them.
@@ -2567,18 +2671,7 @@ async function pressAt(tab, rect) {
   contents.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1 });
 }
 
-async function typeText(contents, text) {
-  for (const key of text) {
-    // A key Chromium has no code for (some symbols) still arrives as its character.
-    try { contents.sendInputEvent({ type: 'keyDown', keyCode: key }); } catch {}
-    contents.sendInputEvent({ type: 'char', keyCode: key });
-    await sleep(between(15, 45));
-    try { contents.sendInputEvent({ type: 'keyUp', keyCode: key }); } catch {}
-    await sleep(between(30, 95)); // a quick typist: a dozen checkout fields still take seconds, not minutes
-  }
-}
-
-/** Clicks into each field the autofill script listed and types its value. */
+/** Clicks into each field the autofill script listed and puts its value in at once, as a paste does. */
 async function typePlanned(tab) {
   const contents = tab.view.webContents;
   for (let index = 0; index < 60; index++) {
@@ -2589,10 +2682,11 @@ async function typePlanned(tab) {
       if (where) await pressAt(tab, where);
       const text = await inHumanWorld(contents, buildInputStepScript('ready', index));
       if (typeof text !== 'string') continue; // the field left the page
-      await sleep(between(90, 240));
-      await typeText(contents, text);
+      await sleep(between(60, 160));
+      // Typing key by key took a few seconds a field; a paste is what a person with a password manager does.
+      await answered(contents.insertText(text));
       await inHumanWorld(contents, buildInputStepScript('check', index));
-      await sleep(between(150, 420));
+      await sleep(between(120, 320));
     } catch { return; } // the page navigated away mid-form
   }
 }
@@ -2724,6 +2818,11 @@ function openSignInPage(tab) {
 }
 
 async function autoLogin(tab, cardIndex = 0) {
+  tab.loggingIn = true; // it waits for the one-time code itself (see maybeAutoOTP)
+  try { return await runAutoLogin(tab, cardIndex); } finally { tab.loggingIn = false; }
+}
+
+async function runAutoLogin(tab, cardIndex = 0) {
   const profile = findProfile(tab.profileId);
   if (!profile) return { error: 'Assign a profile to this tab first.' };
   // Pick where to go:
@@ -3674,7 +3773,9 @@ ipcMain.handle('snippets:get', () => loadSnippets());
 ipcMain.handle('snippets:save', (_event, list) => saveSnippets(Array.isArray(list) ? list : []));
 ipcMain.on('command', (_event, name, tabId, arg) => runCommand(name, tabId, arg));
 ipcMain.handle('invoke', (_event, name, tabId, arg) => runCommand(name, tabId, arg));
-ipcMain.handle('profiles:list', () => profiles.map(publicProfile));
+ipcMain.handle('profiles:list', () => profiles.map((profile) => publicProfile(withSharedOTPKey(profile))));
+ipcMain.handle('textchest:get', () => ({ hasKey: Boolean(sharedTextChestKey) }));
+ipcMain.handle('textchest:save', (_event, input) => saveTextChestKey(input));
 ipcMain.handle('profiles:import-file', () => importProfilesFile());
 ipcMain.handle('profiles:export-file', async () => {
   if (profiles.length === 0) return { error: 'No profiles to export yet.' };
@@ -4207,7 +4308,7 @@ app.whenReady().then(async () => {
   }
   clockZone = null;
   await restoreWindowsClock();
-  await Promise.all([loadProfiles(), loadSyncCredentials()]);
+  await Promise.all([loadProfiles(), loadSyncCredentials(), loadTextChestKey()]);
   // Only with the accounts loaded: an unreadable profiles file must never look like "no accounts".
   if (profiles.length > 0) await removeOrphanPartitions();
   createWindow();
@@ -4245,7 +4346,7 @@ app.on('will-quit', () => {
  * opens, including a check that finished before the window had loaded.
  */
 const UPDATE_CHECK_INTERVAL = 2 * 60 * 60 * 1000;
-const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, autoOpenOrders: false, telemetryEnabled: true, humanInput: true };
+const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true };
 let settings = { ...SETTINGS_DEFAULTS };
 let autoUpdater = null;
 let updateStatus = { kind: 'idle' };

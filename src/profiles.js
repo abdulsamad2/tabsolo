@@ -680,7 +680,7 @@ function buildAutofillScript(profile, card, extras = {}) {
     // matches those digits to the profile's card and fills that card's CVV.
     cvvByLast4: cvvByLast4(profile.cards),
     cardHintLast4: extras.cardHintLast4 ?? '',
-    // Human mode (main.js typePlanned): text fields are listed for real key presses instead of being set here.
+    // Human mode (main.js typePlanned): text fields are listed to be clicked and filled from there instead of being set here.
     human: Boolean(extras.human),
   };
   // OTP-only fill (the auto-OTP watcher): blank every value but the one-time code, so inserting the

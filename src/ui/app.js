@@ -731,6 +731,9 @@ function renderProfileDetails(profile, tab) {
       copy: code,
       extra: [iconButton('↻', 'fetch-otp', 'Watch for the code and fill it into the page automatically when it arrives (also copies it)')],
     }));
+  } else {
+    // Always shown: a missing row looked like the feature had gone.
+    rows.push(detailRow('OTP Code', 'Not set up: add an SMS Number here and a TextChest key in Settings', { copy: '' }));
   }
   if (profile.dob) rows.push(detailRow('Birthday', profile.dob));
   if (profile.buyer) rows.push(detailRow('Buyer', profile.buyer));
@@ -1555,6 +1558,7 @@ function renderUpdates() {
   $('#setting-autodownload').checked = settings.autoDownload;
   $('#setting-match-tz').checked = settings.matchProxyTimezone !== false;
   $('#setting-human-input').checked = settings.humanInput !== false;
+  $('#setting-seat-prices').checked = settings.seatPrices !== false;
   $('#setting-auto-open-orders').checked = settings.autoOpenOrders === true;
   $('#setting-telemetry').checked = settings.telemetryEnabled !== false; // on by default; unchecking opts out
   $('#update-checked').textContent = lastChecked ? `Last checked ${new Date(lastChecked).toLocaleString()}` : '';
@@ -1575,6 +1579,7 @@ function renderUpdates() {
 async function openSettings() {
   $('#setting-theme').value = document.documentElement.dataset.theme ?? 'system';
   renderSyncSettings();
+  renderTextChest();
   updateInfo = await window.fleet.getUpdateInfo();
   renderUpdates();
   setModal('#settings-sheet', true);
@@ -1638,7 +1643,7 @@ $('#update-dismiss').addEventListener('click', () => {
   bannerDismissedFor = `${status.kind}:${status.version ?? ''}`;
   renderUpdates();
 });
-for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-human-input', 'humanInput'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-telemetry', 'telemetryEnabled']]) {
+for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-telemetry', 'telemetryEnabled']]) {
   $(selector).addEventListener('change', async (event) => {
     updateInfo = await window.fleet.saveSettings({ [key]: event.target.checked });
     renderUpdates();
@@ -1652,6 +1657,29 @@ window.fleet.getUpdateInfo().then((info) => {
   updateInfo = info;
   renderUpdates();
 });
+
+// ---------- SMS codes: the shared TextChest key ----------
+
+const textChestForm = $('#textchest-form');
+async function renderTextChest(info, note) {
+  info ??= await window.fleet.getTextChest();
+  textChestForm.elements.key.value = '';
+  textChestForm.elements.key.placeholder = info.hasKey ? 'Saved — paste a new key to replace it' : 'Paste your TextChest API key';
+  $('#textchest-clear').hidden = !info.hasKey;
+  const status = $('#textchest-status');
+  status.classList.toggle('error', Boolean(info.error));
+  status.textContent = info.error || info.warning || note || (info.hasKey ? 'A key is saved.' : 'Not set up yet.');
+}
+async function saveTextChest(input, note) {
+  const result = await window.fleet.saveTextChest(input);
+  await renderTextChest(result, result.error ? '' : note);
+  await refreshProfiles(); // accounts with an SMS number gain or lose their OTP row
+}
+textChestForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  saveTextChest({ key: textChestForm.elements.key.value }, 'Saved.');
+});
+$('#textchest-clear').addEventListener('click', () => saveTextChest({ clear: true }, 'Removed.'));
 
 // ---------- Automatiq Sync: settings ----------
 

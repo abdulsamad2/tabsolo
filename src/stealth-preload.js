@@ -34,7 +34,12 @@ try {
       const raw = event.clipboardData?.getData('text/plain');
       if (!raw || !raw.startsWith(CLIP_PREFIX)) return;
       // Synchronous IPC — paste must be substituted inside the same event handler.
-      const plain = ipcRenderer.sendSync('clipboard:decrypt-sync', raw);
+      // Main decides from this whether the copied value may go here (a card number only into a payment field).
+      const box = document.activeElement;
+      const about = [box?.name, box?.id, box?.placeholder, box?.getAttribute?.('aria-label'), box?.getAttribute?.('autocomplete'), box?.labels?.[0]?.textContent].join(' ');
+      const field = box?.type === 'password' ? 'password'
+        : /\bcc-|card|cc.?num|\bpan\b|cvv|cvc|\bcsc\b|security.?code|expir|exp.?(date|month|year)|mm.?\/.?yy/i.test(about) ? 'card' : 'other';
+      const plain = ipcRenderer.sendSync('clipboard:decrypt-sync', raw, field);
       event.preventDefault();
       event.stopPropagation();
       if (typeof plain !== 'string' || plain.length === 0) return;

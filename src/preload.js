@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld('fleet', {
   getSyncSettings: () => ipcRenderer.invoke('sync:get-settings'),
   saveSyncSettings: (input) => ipcRenderer.invoke('sync:save-settings', input),
   testSync: () => ipcRenderer.invoke('sync:test'),
+  getTextChest: () => ipcRenderer.invoke('textchest:get'),
+  saveTextChest: (input) => ipcRenderer.invoke('textchest:save', input),
   scanProxies: () => ipcRenderer.invoke('proxies:scan'),
   scanProxyText: (text) => ipcRenderer.invoke('proxies:scan-text', text),
   testSeatMatch: (payload) => ipcRenderer.invoke('seats:test', payload),
