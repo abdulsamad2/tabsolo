@@ -116,6 +116,7 @@
   <div id="browser" hidden>
     <div id="chrome">
       <nav id="tab-strip">
+        <button id="orders-tab" role="tab" aria-selected="false" title="Orders to handle, live from Automatiq" hidden>Orders<span id="orders-count"></span></button>
         <div id="tabs" role="tablist"></div>
         <button id="new-tab" class="icon" title="New tab (Ctrl/⌘ T)" aria-label="New tab">+</button>
       </nav>
@@ -138,7 +139,7 @@
           <span class="group-dot" aria-hidden="true"></span><span class="group-badge-name"></span><span class="group-lock" aria-hidden="true">🔒</span>
         </button>
         <div id="fav-profiles" class="fav-profiles" title="Click a favorite profile to open a tab with it"></div>
-        <button id="orders-open" title="Your Automatiq Sync orders (Ctrl/⌘ Shift U)" hidden>Orders</button>
+        <button id="orders-open" class="orders-feature" title="Your Automatiq Sync orders" hidden>Orders</button>
         <button id="seat-test-open" title="Dev: inject the TM seat matcher into the current tab with a fake order" hidden>🧪 Seat test</button>
         <button id="record-toggle" title="Record every click, input, and navigation on this tab. Stop to save as a reusable playbook." hidden>🔴 Record</button>
         <button id="playbooks-open" title="Open the saved playbooks library" hidden>📜 Playbooks</button>
@@ -147,6 +148,11 @@
         <button id="more-menu-btn" class="icon" title="More actions" aria-label="More actions" aria-haspopup="menu">⋯</button>
       </div>
       <div id="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+      <div id="order-ack" role="alert" hidden>
+        <span class="ack-bell" aria-hidden="true">🔔</span><strong id="order-ack-text"></strong>
+        <button id="order-ack-open" type="button">Open orders</button>
+        <button id="order-ack-btn" type="button" class="primary">Acknowledge</button>
+      </div>
       <div id="update-banner" role="status" hidden>
         <span id="update-text"></span>
         <button id="update-download" hidden>Download</button>
@@ -161,6 +167,15 @@
     </div>
 
     <aside id="panel" hidden>
+      <!-- The order on this tab. It moves into a small window of its own, the order note, the first time it is shown (app.js). -->
+      <section id="order-section" hidden>
+        <header class="note-head">
+          <strong id="order-title"></strong>
+          <button type="button" id="order-fold" class="pd-btn" data-action="fold" aria-expanded="true" title="Fold the note down to its title, or open it again">▾</button>
+          <button type="button" id="order-unpin" class="pd-btn" data-action="unpin" title="Close this order" aria-label="Close this order" hidden>×</button>
+        </header>
+        <div id="order-rows"></div>
+      </section>
       <section id="profile-section" data-mode="list">
         <div class="panel-head">
           <div class="profile-picker">
@@ -472,7 +487,10 @@
         <label class="check"><input id="setting-match-tz" type="checkbox"><span>Set the clock to the proxies' timezone<small class="hint">Each tab's pages use that tab's proxy timezone, not this computer's clock. A Los Angeles proxy shows Pacific time even when the computer is set to New York, Seoul, or anywhere else, and a tab on another proxy keeps its own time. This computer's clock is not changed.</small></span></label>
         <label class="check"><input id="setting-human-input" type="checkbox"><span>Click and fill like a person<small class="hint">Autofill and the sign-in shortcuts click into each field with the mouse and put its value in the way a paste does, and work through selected tabs one at a time, so sites don't see a script. Turn off for instant fill on every tab at once: faster, but far easier for a site to flag.</small></span></label>
         <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">On a Ticketmaster seat map, available seats and their sections are coloured from cheapest (green) to most expensive (red), with a legend of the price ranges. Applies to pages opened after you change it.</small></span></label>
-        <label class="check" hidden><input id="setting-auto-open-orders" type="checkbox"><span>Auto-open new invoiced orders<small class="hint">Polls Automatiq every two minutes. For each new invoiced order a tab opens on the Ticketmaster search for its event. When the tab reaches a Ticketmaster event page an overlay highlights the matching Section · Row · Seats from the order; press <kbd>⌘ Enter</kbd> (or <kbd>Ctrl Enter</kbd>) to click the match. Final purchase is still manual.</small></span></label>
+        <label class="check orders-feature" hidden><input id="setting-auto-open-orders" type="checkbox"><span>Auto-open new invoiced orders<small class="hint">Polls Automatiq every two minutes. For each new invoiced order a tab opens on the Ticketmaster search for its event. When the tab reaches a Ticketmaster event page an overlay highlights the matching Section · Row · Seats from the order; press <kbd>⌘ Enter</kbd> (or <kbd>Ctrl Enter</kbd>) to click the match. Final purchase is still manual.</small></span></label>
+        <label class="check orders-feature" hidden><input id="setting-orders-page" type="checkbox"><span>Keep an Orders page<small class="hint">Adds an Orders tab that is always there, before your other tabs. It asks Automatiq every 10 seconds, so a new sale shows up by itself.</small></span></label>
+        <label class="check orders-feature" hidden><input id="setting-order-alarm" type="checkbox"><span>Sound an alarm for a new order<small class="hint">A loud alarm and a notification when a new order arrives. It rings every 10 seconds until someone presses Acknowledge on the red bar under the toolbar. Needs the Orders page above.</small></span></label>
+        <p class="orders-feature" hidden><button id="order-alarm-test" type="button">Test the alarm</button></p>
       </section>
 
       <section class="settings-group">
@@ -488,7 +506,7 @@
         </form>
       </section>
 
-      <section class="settings-group" hidden>
+      <section class="settings-group orders-feature" hidden>
         <h3>Automatiq Sync</h3>
         <p class="hint">Find these in <strong>Sync → Settings</strong>. Used for the Orders screen; the token is stored encrypted.</p>
         <form id="sync-form" class="sync-form" autocomplete="off">
@@ -500,6 +518,21 @@
             <button type="button" id="sync-clear" class="danger" hidden>Remove token</button>
           </div>
           <p id="sync-status" class="hint"></p>
+        </form>
+      </section>
+
+      <section class="settings-group orders-feature" hidden>
+        <h3>Order portal</h3>
+        <p class="hint">Optional. Your scraper portal adds to each order the event's Ticketmaster page, issue flags and the accounts holding tickets. The key is the portal's <strong>EXTENSION_API_KEY</strong>; it is stored encrypted.</p>
+        <form id="portal-form" class="sync-form" autocomplete="off">
+          <label>Portal address<input name="url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://portal.example.com or 203.0.113.5:3000"></label>
+          <label>API key<input name="key" type="password" spellcheck="false"></label>
+          <div class="inline">
+            <button type="submit" class="primary-soft">Save</button>
+            <button type="button" id="portal-test">Test connection</button>
+            <button type="button" id="portal-clear" class="danger" hidden>Disconnect</button>
+          </div>
+          <p id="portal-status" class="hint" role="status"></p>
         </form>
       </section>
 
@@ -524,8 +557,9 @@
   <div id="orders-sheet" class="modal" role="dialog" aria-labelledby="orders-title" hidden>
     <div class="orders-card">
       <header class="orders-head">
-        <h2 id="orders-title">New orders</h2>
-        <span class="hint">Last 25 invoiced</span>
+        <h2 id="orders-title">Orders to handle</h2>
+        <span class="hint">Invoiced and problem orders, newest first. Confirmed orders leave this list.</span>
+        <span id="orders-live" role="status"></span>
         <span class="spacer"></span>
         <button id="orders-refresh" title="Refresh">↻ Refresh</button>
         <button id="orders-close" class="icon" aria-label="Close">×</button>

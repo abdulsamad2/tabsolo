@@ -6,7 +6,7 @@
 // <path data-component="svg__section" data-section-id="…">. Ticketmaster changes its pages: expect
 // maintenance when those names stop matching.
 
-/** Cheapest first. Past five different prices, each colour covers a range. */
+/** Cheapest first: the scale every price's colour is mixed from. */
 const BAND_COLORS = ['#1a9850', '#91cf60', '#fee08b', '#fc8d59', '#d73027'];
 
 /** "GEYDU[A,Q[M,Q]]" → GEYDUA, GEYDUQM, GEYDUQQ: seat ids are sent as a tree of shared prefixes. */
@@ -99,18 +99,17 @@ function addStandard(prices, read) {
   return prices;
 }
 
-/** Up to five price bands, each holding about the same number of different prices: [{ from, to, color }]. */
+/** One colour per different price, cheapest green through yellow to dearest red: [{ from, to, color }]. */
 function priceBands(values) {
   const unique = [...new Set(values)].sort((a, b) => a - b);
-  const count = Math.min(BAND_COLORS.length, unique.length);
-  const bands = [];
-  for (let i = 0; i < count; i++) {
-    const slice = unique.slice(Math.floor(i * unique.length / count), Math.floor((i + 1) * unique.length / count));
-    // With fewer bands than colours, spread them over the whole scale so the dearest is still red.
-    const color = BAND_COLORS[count === 1 ? 0 : Math.round(i * (BAND_COLORS.length - 1) / (count - 1))];
-    bands.push({ from: slice[0], to: slice[slice.length - 1], color });
-  }
-  return bands;
+  const stops = BAND_COLORS.map((hex) => [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16)));
+  return unique.map((price, i) => {
+    const at = unique.length === 1 ? 0 : i * (stops.length - 1) / (unique.length - 1);
+    const low = Math.min(Math.floor(at), stops.length - 2);
+    const mixed = stops[low].map((channel, c) => Math.round(channel + (stops[low + 1][c] - channel) * (at - low)));
+    // shortcut: past a few hundred different prices, neighbours can round to the same colour.
+    return { from: price, to: price, color: `#${mixed.map((channel) => channel.toString(16).padStart(2, '0')).join('')}` };
+  });
 }
 
 /* Runs inside the page (an isolated world); must be self-contained. */
@@ -157,7 +156,10 @@ function pagePaintSeats(data) {
     const title = Object.assign(document.createElement('div'), { textContent: 'Seat prices' });
     title.style.cssText = 'font-weight:700;margin-bottom:2px';
     title.prepend(close);
-    box.replaceChildren(title, ...globalThis.__tsSeatPrices.bands.map((band) => {
+    // Every price has its own colour; the legend names at most ten of them, cheapest to dearest.
+    const all = globalThis.__tsSeatPrices.bands;
+    const shown = all.length <= 10 ? all : Array.from({ length: 10 }, (_, i) => all[Math.round(i * (all.length - 1) / 9)]);
+    box.replaceChildren(title, ...shown.map((band) => {
       const row = document.createElement('div');
       const dot = document.createElement('span');
       dot.style.cssText = `display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;background:${band.color}`;

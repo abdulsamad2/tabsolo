@@ -30,12 +30,11 @@ test('each seat gets its offer price and each section its cheapest', () => {
   assert.match(buildSeatPriceScript(prices), /"sectionNames":\{"126":49\}/);
 });
 
-test('the same price always gets the same colour, cheapest green and dearest red', () => {
+test('each different price gets its own colour, cheapest green and dearest red', () => {
   assert.deepStrictEqual(priceBands([20, 10, 20]).map((b) => [b.from, b.to, b.color]), [[10, 10, '#1a9850'], [20, 20, '#d73027']]);
-  const bands = priceBands([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-  assert.strictEqual(bands.length, 5);
-  assert.strictEqual(bands[0].from, 1);
-  assert.strictEqual(bands[4].to, 12);
-  // No gaps or overlaps: every price falls in exactly one band.
-  for (let i = 1; i < bands.length; i++) assert.ok(bands[i].from > bands[i - 1].to);
+  assert.deepStrictEqual(priceBands([7]).map((b) => b.color), ['#1a9850']);
+  const bands = priceBands(Array.from({ length: 200 }, (_, i) => 20 + i * 1.5));
+  assert.strictEqual(bands.length, 200);
+  assert.strictEqual(new Set(bands.map((b) => b.color)).size, 200);
+  assert.deepStrictEqual([bands[0].color, bands[199].color], ['#1a9850', '#d73027']);
 });

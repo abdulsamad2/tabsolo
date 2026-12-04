@@ -70,6 +70,8 @@ async function fetchOrders(fetchImpl, credentials, params = {}, baseURL = SYNC_B
         'X-Api-Token': String(credentials.apiToken),
         Accept: 'application/json',
       },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(15000),
     });
   } catch (error) {
     return { error: `Couldn't reach Automatiq: ${String(error?.message ?? error).split('\n')[0]}` };
@@ -92,6 +94,68 @@ async function fetchOrders(fetchImpl, credentials, params = {}, baseURL = SYNC_B
 }
 
 /**
+ * One order as the side panel shows it: the order itself (which, unlike the list, names the customer)
+ * and its transfers (who the tickets went to, and the seat numbers once tickets are attached).
+ * Returns { order } with those folded into flat fields, or { error }.
+ */
+const syncHeaders = (credentials) => ({ 'X-Company-Id': String(credentials.companyId), 'X-Api-Token': String(credentials.apiToken), Accept: 'application/json' });
+/** Why a call about one order can't be made, or null. */
+const orderCallProblem = (credentials, id) => {
+  if (!credentials?.companyId || !credentials?.apiToken) return { error: 'Add your Automatiq Sync Company ID and API token in Settings first.', needsSetup: true };
+  return /^\d+$/.test(String(id ?? '')) ? null : { error: 'This order has no Automatiq id.' };
+};
+
+/** Confirms a sale (PATCH /orders/{id}/confirm), as the Confirm button in Sync and in the portal does. Returns { ok } or { error }. */
+async function confirmOrder(fetchImpl, credentials, id, baseURL = SYNC_BASE_URL) {
+  const problem = orderCallProblem(credentials, id);
+  if (problem) return problem;
+  let response;
+  try {
+    response = await fetchImpl(new URL(`/sync/api/orders/${id}/confirm`, baseURL).toString(), {
+      method: 'PATCH', headers: { ...syncHeaders(credentials), 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    return { error: `Couldn't reach Automatiq: ${String(error?.message ?? error).split('\n')[0]}` };
+  }
+  return response.ok ? { ok: true } : { error: describeFailure(response.status, await response.text()) };
+}
+
+async function fetchOrderDetail(fetchImpl, credentials, id, baseURL = SYNC_BASE_URL) {
+  const problem = orderCallProblem(credentials, id);
+  if (problem) return problem;
+  const get = async (path) => {
+    const response = await fetchImpl(new URL(path, baseURL).toString(), { headers: syncHeaders(credentials), cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    const body = await response.text();
+    if (!response.ok) throw new Error(describeFailure(response.status, body));
+    return JSON.parse(body);
+  };
+  let order;
+  let transfers;
+  try {
+    // Together, so the panel waits for the slower of the two, not their sum. Transfers are extra: without them the order still shows.
+    [order, transfers] = await Promise.all([get(`/sync/api/orders/${id}`), get(`/sync/api/transfers?order_id=${id}`).catch(() => null)]);
+  } catch (error) {
+    return { error: /^Automatiq /.test(error.message) ? error.message : `Couldn't reach Automatiq: ${String(error?.message ?? error).split('\n')[0]}` };
+  }
+  if (!order || typeof order !== 'object' || Array.isArray(order)) return { error: 'Automatiq sent an order that can\'t be read.' };
+  const { customer, ...flat } = order;
+  const list = Array.isArray(transfers?.transfers) ? transfers.transfers : Array.isArray(transfers?.data) ? transfers.data : Array.isArray(transfers) ? transfers : [];
+  const seats = [...new Set(list.flatMap((t) => (t.tickets ?? []).map((ticket) => Number(ticket.seat))).filter(Number.isFinite))].sort((x, y) => x - y);
+  const text = (...parts) => parts.filter(Boolean).join(' ').trim() || undefined;
+  return {
+    order: {
+      ...flat,
+      customer_name: text(customer?.first_name, customer?.last_name),
+      customer_email: customer?.email || undefined,
+      customer_phone: customer?.phone || undefined,
+      transfer_to_email: [...new Set(list.map((t) => t.email).filter(Boolean))].join(', ') || undefined,
+      transfer_to_name: [...new Set(list.map((t) => text(t.first_name, t.last_name)).filter(Boolean))].join(', ') || undefined,
+      ...(seats.length && { low_seat: seats[0], high_seat: seats[seats.length - 1], seats: seats.join(', ') }),
+    },
+  };
+}
+
+/**
  * Prefers a direct event URL when the order record carries one (Automatiq sometimes includes
  * `event_url` / `primary_marketplace_url` depending on the integration). Falls back to a
  * Ticketmaster search by event name + date — TM has no venue or time filter, and adding the venue
@@ -108,12 +172,9 @@ function eventSearchURL(event = {}) {
   const name = String(event.eventName ?? '').trim();
   if (!name) return null;
   const url = new URL('https://www.ticketmaster.com/search');
+  // Name only: Ticketmaster's date filter works in UTC, so an evening show can fall on the next day
+  // and the page shows nothing. The date is in the tab's note to pick the right show.
   url.searchParams.set('q', name.slice(0, 200));
-  const date = /^(\d{4}-\d{2}-\d{2})/.exec(String(event.occursAt ?? ''))?.[1];
-  if (date) {
-    url.searchParams.set('startDate', date);
-    url.searchParams.set('endDate', date);
-  }
   return url.toString();
 }
 
@@ -133,4 +194,4 @@ function eventSearchNote(event = {}) {
 
 
 
-module.exports = { eventSearchURL, eventSearchNote, SYNC_BASE_URL, ORDER_STATUSES, MARKETPLACES, MAX_PAGE_SIZE, ordersURL, fetchOrders, describeFailure };
+module.exports = { eventSearchURL, eventSearchNote, SYNC_BASE_URL, ORDER_STATUSES, MARKETPLACES, MAX_PAGE_SIZE, ordersURL, fetchOrders, fetchOrderDetail, confirmOrder, describeFailure };

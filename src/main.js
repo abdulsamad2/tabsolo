@@ -51,6 +51,7 @@ const resolveForTab = (profile, ...rest) => resolveWithProfile(withSharedOTPKey(
 instrumentIpc(ipcMain, () => telemetryClient);
 const { parseSheetURL, csvExportURL, viewURL, isSheetsURL, sheetListURL, parseSheetList } = require('./sheets');
 const sync = require('./sync');
+const portal = require('./portal');
 const { execFile, execFileSync } = require('node:child_process');
 
 // Scrub the automation tells out of the UA and client hints before any session is created. Electron's
@@ -156,6 +157,8 @@ const TAB_COLORS = [
 ].map(([name, hex]) => ({ name, hex }));
 
 let win = null;
+let orderNote = null; // the order note: a small frameless window over the page that the UI opens and fills in
+const ORDER_NOTE_WIDTH = 300;
 let overlayOpen = false;
 let config = loadConfig();
 let mode = 'launcher'; // 'launcher' | 'browser'
@@ -265,6 +268,103 @@ async function saveSyncCredentials(input) {
   return syncSettingsInfo();
 }
 
+// ---------- Scraper portal (optional) ----------
+//
+// Our own portal knows things about an order that Automatiq does not say: the event's Ticketmaster
+// page, issue flags and the accounts that bought tickets to it. Its address and key are typed in
+// Settings; the key is encrypted like the Sync token and never sent to the window.
+let portalSettings = { url: '', key: '' };
+
+async function loadPortalSettings() {
+  try {
+    const stored = JSON.parse(fs.readFileSync(dataPath('portal.json'), 'utf8'));
+    portalSettings = {
+      url: String(stored.url ?? ''),
+      key: stored.key ? (await safeStorage.decryptStringAsync(Buffer.from(stored.key, 'base64'))).result : '',
+    };
+  } catch {
+    portalSettings = { url: '', key: '' };
+  }
+}
+
+const portalInfo = () => ({ url: portalSettings.url, hasKey: Boolean(portalSettings.key) });
+const portalReady = () => Boolean(portalSettings.url && portalSettings.key);
+
+/** Body: { url, key } to save (a blank key keeps the saved one), { clear: true } to disconnect. */
+async function savePortalSettings(input) {
+  if (input?.clear) {
+    portalSettings = { url: '', key: '' };
+  } else {
+    const url = portal.portalBase(input?.url);
+    if (!url) return { ...portalInfo(), error: 'That is not a web address. Type it like https://portal.example.com or http://203.0.113.5:3000' };
+    // A saved key belongs to the address it was saved with: it is never sent to a different one.
+    portalSettings = { url, key: String(input?.key ?? '').trim() || (url === portalSettings.url ? portalSettings.key : '') };
+  }
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+    writeData('portal.json', { url: portalSettings.url });
+    return { ...portalInfo(), warning: 'Your system keychain is unavailable, so the portal key is kept only until TabSolo quits.' };
+  }
+  writeData('portal.json', {
+    url: portalSettings.url,
+    key: portalSettings.key ? (await safeStorage.encryptStringAsync(portalSettings.key)).toString('base64') : '',
+  });
+  return portalInfo();
+}
+// Shown after saving or testing an http:// portal that is not on this computer. It is allowed (many
+// teams reach their server by number), but never silently.
+const portalWarning = () => (portal.portalInClear(portalSettings.url)
+  ? 'This address is not encrypted (http): the key and customer details can be read on the way. Use an https:// address when the portal has one.'
+  : undefined);
+
+const netFetch = (url, options) => net.fetch(url, options);
+const syncBaseURL = () => process.env.TABSOLO_SYNC_URL || sync.SYNC_BASE_URL;
+
+/**
+ * The side panel's order: Automatiq's own record (with customer and transfers) and the portal's
+ * additions, asked for together so the panel waits for the slower one, not both in turn.
+ * Returns { order } or { error }.
+ */
+async function orderDetail(id) {
+  const detail = await sync.fetchOrderDetail(netFetch, activeSyncCredentials(), id, syncBaseURL());
+  if (detail.order) addPortalLinks([detail.order]);
+  return detail.order && portalProblem ? { ...detail, portalError: portalProblem } : detail;
+}
+
+// Orders always come from Automatiq. The portal only adds what it knows (the event's Ticketmaster
+// page, an issue flag, the accounts holding tickets) and is never waited for: its last answer is
+// added at once, and it is asked again alongside, so a slow or missing portal never slows orders.
+const portalFacts = new Map(); // Automatiq order id -> what the portal last said (null: nothing)
+let portalProblem = null;
+let portalAsking = false;
+
+function addPortalLinks(orders) {
+  for (const order of orders) portal.addPortalFacts(order, portalFacts.get(String(order.id)));
+  askPortal(orders.map((order) => order.id));
+}
+
+async function askPortal(ids) {
+  if (!portalReady() || portalAsking || ids.length === 0) return;
+  portalAsking = true;
+  try {
+    const known = await portal.fetchPortalOrders(netFetch, portalSettings, ids);
+    portalProblem = known.error ?? null;
+    if (known.error) return;
+    let changed = false;
+    for (const id of ids) {
+      const facts = known.orders[id] ?? null;
+      if (JSON.stringify(facts) !== JSON.stringify(portalFacts.get(String(id)) ?? null)) changed = true;
+      portalFacts.set(String(id), facts);
+    }
+    // New links: the live page gets them on its next round now, and the window redraws what is open.
+    if (changed) {
+      if (liveOrdersTimer) pollLiveOrders();
+      win?.webContents.send('portal-facts');
+    }
+  } finally {
+    portalAsking = false;
+  }
+}
+
 // Local order-status store (new / working / handled). The listSyncOrders response annotates each
 // order with its locally-tracked status so the renderer can colour and filter them.
 let orderStatusStore = null;
@@ -274,11 +374,11 @@ function ensureOrderStatusStore() {
 }
 
 async function listSyncOrders(params) {
-  const baseURL = process.env.TABSOLO_SYNC_URL || sync.SYNC_BASE_URL;
-  const result = await sync.fetchOrders((url, options) => net.fetch(url, options), activeSyncCredentials(), params, baseURL);
+  const result = await sync.fetchOrders(netFetch, activeSyncCredentials(), params, syncBaseURL());
   if (Array.isArray(result?.orders)) {
     const store = ensureOrderStatusStore();
     for (const order of result.orders) order.localStatus = store.get(order.id);
+    addPortalLinks(result.orders);
   }
   return result;
 }
@@ -322,6 +422,11 @@ function orderToEvent(order) {
 
 let orderWatcher = null;
 const tabOrderPayload = new WeakMap(); // tab -> order record (for seat-match injection)
+/** The Automatiq order a tab is working on, for the side panel: the watcher keeps the record itself, Search keeps it under `order`. */
+const orderOnTab = (tab) => {
+  const payload = tabOrderPayload.get(tab);
+  return payload?.order ?? (payload?.order_id ? payload : null);
+};
 
 function startOrderWatcher() {
   if (orderWatcher?.isRunning()) return;
@@ -345,6 +450,67 @@ function startOrderWatcher() {
 
 function stopOrderWatcher() {
   if (orderWatcher) { orderWatcher.stop(); orderWatcher = null; }
+}
+
+// ---------- Live Orders page ----------
+//
+// With "Keep an Orders page" on, the orders that need someone are asked for every few seconds here,
+// not in the window, whose timers slow down when it is in the background. Every answer goes straight
+// to the window, and an order not seen before raises the alarm.
+
+const LIVE_ORDERS = { status: 'invoiced,pending,problem', limit: 10, page: 1, orderBy: 'created_at', direction: 'desc' };
+// shortcut: everyone on one Automatiq token polls on their own (6 requests a minute each, of the
+// token's 100, which the portal also spends). Past about eight people on one token, serve this list from the portal instead.
+const LIVE_ORDERS_MS = 10000;
+let liveOrdersTimer = null;
+let liveOrdersBusy = false;
+let liveOrdersWait = 0; // after a failure: no new request before this time
+let liveOrdersSeen = null; // ids already announced; null until the first answer, which announces nothing
+
+async function pollLiveOrders() {
+  if (liveOrdersBusy || !win || Date.now() < liveOrdersWait) return;
+  liveOrdersBusy = true;
+  try {
+    const result = await listSyncOrders(LIVE_ORDERS);
+    if (!liveOrdersTimer) return; // turned off while the request was out
+    // A failure is tried again soon; a full rate limit waits out Automatiq's minute.
+    liveOrdersWait = result.error ? Date.now() + (result.status === 429 ? 60000 : 10000) : 0;
+    const fresh = (result.orders ?? []).filter((order) => liveOrdersSeen && !liveOrdersSeen.has(String(order.id)));
+    if (result.orders) liveOrdersSeen = new Set([...(liveOrdersSeen ?? []), ...result.orders.map((order) => String(order.id))]);
+    win?.webContents.send('orders-live', { ...result, fresh: fresh.map((order) => order.id) });
+    if (fresh.length) {
+      orderAlert(
+        fresh.length === 1 ? `New order #${fresh[0].order_id}` : `${fresh.length} new orders`,
+        fresh.slice(0, 3).map((order) => [order.event_name, order.section && `Sec ${order.section}`, order.quantity && `Qty ${order.quantity}`].filter(Boolean).join(' · ')).join('\n'),
+      );
+    }
+  } catch {
+    liveOrdersWait = Date.now() + 10000;
+  } finally {
+    liveOrdersBusy = false;
+  }
+}
+
+/** The system notification for a new order. Clicking it brings TabSolo forward on the Orders page. */
+function orderAlert(title, body) {
+  if (!Notification.isSupported()) return;
+  // The window sounds the alarm (so its Settings switch works); the notice stays up where the system allows.
+  const alert = new Notification({ title, body, silent: true, urgency: 'critical', timeoutType: 'never' });
+  alert.on('click', () => { win?.show(); win?.webContents.send('open-orders'); });
+  alert.show();
+}
+ipcMain.on('orders:test-alarm', () => orderAlert('TabSolo order alarm', 'This is how a new order is announced.'));
+
+function startLiveOrders() {
+  if (liveOrdersTimer) return;
+  liveOrdersTimer = setInterval(pollLiveOrders, LIVE_ORDERS_MS);
+  pollLiveOrders();
+}
+
+function stopLiveOrders() {
+  clearInterval(liveOrdersTimer);
+  liveOrdersTimer = null;
+  liveOrdersSeen = null;
 }
 
 // ---------- Config & snippets ----------
@@ -882,6 +1048,7 @@ async function startSession(newConfig) {
   saveSessionState();
   // Now that a pool and tabs exist, the watcher can open order tabs safely.
   if (settings.autoOpenOrders) startOrderWatcher();
+  if (settings.ordersPage) startLiveOrders();
 }
 
 // keepSnapshot: closing the window (esp. on macOS, where the app stays alive) must leave the saved
@@ -889,6 +1056,7 @@ async function startSession(newConfig) {
 // clears the snapshot.
 function endSession({ keepSnapshot = false } = {}) {
   stopOrderWatcher(); // no session to open order tabs into
+  stopLiveOrders();
   for (const tab of tabs) destroyTab(tab);
   tabs = [];
   groups = [];
@@ -3447,6 +3615,7 @@ function snapshot() {
         // order's human-readable number is surfaced so the strip can show a ◆#123 chip and the
         // user never loses the mapping between tab and order.
         orderId: tabOrderPayload.get(tab)?.order_id ?? tabOrderPayload.get(tab)?.orderId ?? null,
+        order: orderOnTab(tab),
         onSheet,
       };
     }),
@@ -3802,7 +3971,18 @@ ipcMain.handle('sync:test', async () => {
   const result = await listSyncOrders({ limit: 1 });
   return result.error ? { error: result.error } : { ok: true, count: result.count };
 });
+ipcMain.handle('portal:get-settings', () => portalInfo());
+ipcMain.handle('portal:save-settings', async (_event, input) => {
+  const saved = await savePortalSettings(input);
+  return saved.error || saved.warning || !portalWarning() ? saved : { ...saved, warning: `Saved. ${portalWarning()}` };
+});
+ipcMain.handle('portal:test', async () => {
+  const result = await portal.fetchPortalOrders(netFetch, portalSettings, [1]);
+  return result.error ? { error: result.error } : { ok: true, warning: portalWarning() };
+});
 ipcMain.handle('orders:list', (_event, params) => listSyncOrders(params ?? {}));
+ipcMain.handle('orders:detail', (_event, id) => orderDetail(id));
+ipcMain.handle('orders:confirm', (_event, id) => sync.confirmOrder(netFetch, activeSyncCredentials(), id, syncBaseURL()));
 ipcMain.handle('orders:set-status', (_event, { id, status } = {}) => markOrderStatus(id, status));
 
 // Account health — on-demand background check that returns {profileId, status, reason} per account.
@@ -3857,6 +4037,13 @@ ipcMain.handle('shortcuts:set', (_event, { id, accelerator }) => {
   return { ok: true, current: currentAccelerators() };
 });
 ipcMain.handle('shortcuts:reset', () => { saveShortcutOverrides({}); return { ok: true, current: currentAccelerators() }; });
+// The order note is as tall as what it shows, up to most of the window. A height of 0 puts it away.
+ipcMain.on('order-note', (_event, height) => {
+  if (!win || !orderNote || orderNote.isDestroyed()) return;
+  if (!(height > 0)) return orderNote.hide();
+  orderNote.setContentSize(orderNote.getContentSize()[0], Math.round(Math.min(height, win.getContentSize()[1] * 0.8)));
+  if (!orderNote.isVisible()) orderNote.showInactive(); // without taking the keyboard from the page
+});
 ipcMain.on('overlay', (_event, open) => {
   overlayOpen = Boolean(open);
   layout();
@@ -4128,8 +4315,18 @@ function createWindow() {
   win.on('closed', () => {
     win = null;
   });
-  // The chrome UI is local and never navigates or opens windows.
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // The chrome UI is local and never navigates. The one window it opens is the order note: a small
+  // blank window that floats over the page, which the UI fills in itself (see renderOrderNote in app.js).
+  win.webContents.setWindowOpenHandler(({ url, frameName }) => (url === 'about:blank' && frameName === 'order-note'
+    ? { action: 'allow', overrideBrowserWindowOptions: { parent: win, show: false, frame: false, width: ORDER_NOTE_WIDTH, height: 200, minWidth: 220, minHeight: 30, skipTaskbar: true, minimizable: false, maximizable: false, fullscreenable: false } }
+    : { action: 'deny' }));
+  win.webContents.on('did-create-window', (note) => {
+    orderNote = note;
+    // It starts at the top right of the page; after that it stays where it is dragged.
+    const page = win.getContentBounds();
+    note.setPosition(page.x + page.width - ORDER_NOTE_WIDTH - 24, page.y + insets.top + 16);
+    note.on('closed', () => { if (orderNote === note) orderNote = null; });
+  });
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   // Bugs in the app's own interface. Tabs are separate web contents, so websites' errors never come through here.
   win.webContents.on('console-message', (event) => { if (event.level === 'error') telemetryClient?.trackError(event.message, { kind: 'ui' }); });
@@ -4257,6 +4454,7 @@ ipcMain.handle('license:portal', async () => {
 ipcMain.handle('license:info', () => ({
   key: licenseClient?.currentLicenseKey() || null,
   plan: licenseClient?.currentPlan() || null,
+  dev: !app.isPackaged, // run from source (npm start): our own tools show whatever the license plan
   deviceId: licenseClient?.deviceId || null,
 }));
 
@@ -4308,7 +4506,7 @@ app.whenReady().then(async () => {
   }
   clockZone = null;
   await restoreWindowsClock();
-  await Promise.all([loadProfiles(), loadSyncCredentials(), loadTextChestKey()]);
+  await Promise.all([loadProfiles(), loadSyncCredentials(), loadPortalSettings(), loadTextChestKey()]);
   // Only with the accounts loaded: an unreadable profiles file must never look like "no accounts".
   if (profiles.length > 0) await removeOrphanPartitions();
   createWindow();
@@ -4346,7 +4544,7 @@ app.on('will-quit', () => {
  * opens, including a check that finished before the window had loaded.
  */
 const UPDATE_CHECK_INTERVAL = 2 * 60 * 60 * 1000;
-const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true };
+const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true };
 let settings = { ...SETTINGS_DEFAULTS };
 let autoUpdater = null;
 let updateStatus = { kind: 'idle' };
@@ -4384,6 +4582,10 @@ function saveSettings(input) {
   if (typeof input?.autoOpenOrders === 'boolean') {
     if (settings.autoOpenOrders && mode === 'browser') startOrderWatcher();
     else stopOrderWatcher();
+  }
+  if (typeof input?.ordersPage === 'boolean') {
+    if (settings.ordersPage && mode === 'browser') startLiveOrders();
+    else stopLiveOrders();
   }
   if (autoUpdater) {
     autoUpdater.autoDownload = CAN_SELF_INSTALL && settings.autoDownload;

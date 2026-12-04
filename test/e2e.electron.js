@@ -4,7 +4,12 @@
 // Launches TabSolo against a local authenticating proxy, drives the real UI, and checks per-tab
 // sessions, Burn IP (new IP + fresh cookies), regions, Switch To Proxy, colors, notes, timers, quick fill and profiles.
 
-const { app, BrowserWindow, webContents, dialog, session } = require('electron');
+const { app, BrowserWindow, webContents, dialog, session, clipboard, Notification } = require('electron');
+
+// Notifications the app raises are recorded, not shown: a test run must not put made-up alerts on
+// the desktop, where a click on one would steer the app mid-test.
+const notifications = [];
+Notification.prototype.show = function show() { notifications.push({ title: this.title, body: this.body }); };
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -129,8 +134,24 @@ const SYNC_ORDERS = Array.from({ length: 120 }, (_, i) => ({
   section: '112', row: 'F', low_seat: '5', high_seat: '6', quantity: 2, unit_price: '120.5', total: '241.00',
   delivery: 'mobile', in_hand: '2026-11-30', error_reason: null, auto_fulfill: true,
 }));
+// The same server stands in for the scraper portal's order route (its key, not Sync's, guards it).
+const portalRequests = [];
 const syncServer = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://sync.test');
+  if (url.pathname === '/api/extension/orders') {
+    portalRequests.push({ ids: url.searchParams.get('ids'), key: req.headers['x-api-key'] });
+    res.setHeader('content-type', 'application/json');
+    if (req.headers['x-api-key'] !== 'portal-e2e-key') {
+      res.writeHead(401);
+      return res.end('{"ok":false,"error":"unauthorized"}');
+    }
+    const ids = url.searchParams.get('ids').split(',').map(Number);
+    const known = { sync_id: 9001, ticketmasterUrl: 'https://e2e.ticketmaster.com/event/1', hasIssue: true, issueNote: 'Seats split across rows' };
+    // The accounts holding tickets to the event: the second is one of our profiles (Bravo) and has the order's section.
+    known.accounts = [{ email: 'stranger@example.com', tickets: 6, sections: ['200'] }, { email: 'bob@example.com', tickets: 4, sections: ['112'] }];
+    const pageOnly = { sync_id: 99998, ticketmasterUrl: 'https://e2e.ticketmaster.com/event/2' };
+    return res.end(JSON.stringify({ ok: true, orders: [known, pageOnly].filter((order) => ids.includes(order.sync_id)) }));
+  }
   if (url.pathname === '/sms') {
     textChestRequests.push({ number: url.searchParams.get('number'), auth: req.headers.authorization });
     return res.end(JSON.stringify([{ msg: 'Your verification code is 482913', ts: Date.now(), from: '22395' }]));
@@ -140,6 +161,20 @@ const syncServer = http.createServer((req, res) => {
   if (req.headers['x-company-id'] !== '4242' || req.headers['x-api-token'] !== 'sync-test-token') {
     res.writeHead(401);
     return res.end('{"error":"Unauthorized"}');
+  }
+  const confirmed = req.method === 'PATCH' && /^\/sync\/api\/orders\/(\d+)\/confirm$/.exec(url.pathname);
+  if (confirmed) {
+    SYNC_ORDERS.find((o) => o.id === Number(confirmed[1])).status = 'confirmed';
+    return res.end('{}');
+  }
+  // One order names its customer; its transfers name who the tickets go to and the seats.
+  const one = /^\/sync\/api\/orders\/(\d+)$/.exec(url.pathname);
+  if (one) {
+    const order = SYNC_ORDERS.find((o) => o.id === Number(one[1]));
+    return res.end(JSON.stringify({ ...order, customer: { first_name: 'Ana', last_name: 'Ruiz', email: 'ana@example.com', phone: '555-0100' } }));
+  }
+  if (url.pathname === '/sync/api/transfers') {
+    return res.end(JSON.stringify({ transfers: [{ email: 'buyer@example.com', first_name: 'Bo', last_name: 'Lee', tickets: [{ seat: 5 }, { seat: 6 }] }] }));
   }
   let rows = SYNC_ORDERS;
   if (url.searchParams.get('status')) rows = rows.filter((o) => url.searchParams.get('status').split(',').includes(o.status));
@@ -559,6 +594,19 @@ app.whenReady().then(async () => {
     const storedSync = fs.readFileSync(path.join(userData, 'sync.json'), 'utf8');
     assert.ok(!storedSync.includes('sync-test-token') && storedSync.includes('4242'), 'token is stored encrypted');
     assert.ok(!(await ui(`window.fleet.getSyncSettings().then(JSON.stringify)`)).includes('sync-test-token'), 'the window never gets the token');
+
+    // The order portal: its address and key are typed in Settings; a wrong key is reported, the right one connects.
+    assert.equal(await ui(`document.querySelector('#portal-form').closest('section').hidden`), false, 'order tools show in a development run');
+    const portalStatus = (wanted) => waitFor(() => ui(`(() => { const t = document.querySelector('#portal-status').textContent; return ${wanted}.test(t) && t; })()`), `portal status ${wanted}`);
+    const typePortal = (key) => ui(`(() => { const f = document.querySelector('#portal-form'); f.elements.url.value = ${JSON.stringify(process.env.TABSOLO_SYNC_URL)}; f.elements.key.value = ${JSON.stringify(key)}; document.querySelector('#portal-test').click(); })()`);
+    await typePortal('wrong-key');
+    await portalStatus('/rejected the key/');
+    await typePortal('portal-e2e-key');
+    await portalStatus('/Connected — the portal accepted the key/');
+    const storedPortal = fs.readFileSync(path.join(userData, 'portal.json'), 'utf8');
+    assert.ok(!storedPortal.includes('portal-e2e-key') && storedPortal.includes('127.0.0.1'), 'the portal key is stored encrypted');
+    assert.ok(!(await ui(`window.fleet.getPortalSettings().then(JSON.stringify)`)).includes('portal-e2e-key'), 'the window never gets the portal key');
+    assert.match((await ui(`window.fleet.savePortalSettings({ url: 'portal', key: 'k' })`)).error, /^That is not a web address/);
     await ui(`document.querySelector('#settings-close').click()`);
 
     // Nothing polls Sync in the background: orders are fetched only when the screen is opened.
@@ -566,57 +614,231 @@ app.whenReady().then(async () => {
     await new Promise((resolve) => setTimeout(resolve, 1500));
     assert.equal(syncRequests.length, requestsAfterSetup, 'no background requests to Sync');
 
-    // The Orders screen shows the last 25 invoiced orders, newest first.
+    // The Orders screen shows the orders that still need someone (invoiced and problem), newest first.
+    SYNC_ORDERS.push({ ...SYNC_ORDERS[5], id: 99998, order_id: '799999998', status: 'problem', event_name: 'Hamilton' });
     SYNC_ORDERS.unshift({ ...SYNC_ORDERS[5], id: 99999, order_id: '799999999', status: 'invoiced', event_name: 'Bad Bunny', occurs_at: '2027-02-14T20:00:00', order_date: new Date().toISOString().slice(0, 19) });
     await ui(`document.querySelector('#orders-open').click()`);
-    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 4`), 'invoiced orders only');
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'invoiced and problem orders only');
     assert.deepEqual(
       [syncRequests.at(-1).query.status, syncRequests.at(-1).query.limit, syncRequests.at(-1).query.order_by_direction],
-      ['invoiced', '25', 'desc'],
+      ['invoiced,pending,problem', '10', 'desc'],
     );
+    assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody tr')].map((row) => row.querySelector('.event strong').textContent + ':' + (row.querySelector('.status-pill')?.textContent ?? 'Invoiced'))`),
+      ['Bad Bunny:Invoiced', 'Taylor Swift:Invoiced', 'Lakers vs Celtics:Invoiced', 'Taylor Swift:Invoiced', 'Hamilton:Problem']);
     assert.equal(await ui(`document.querySelector('#orders-table tbody tr .event strong').textContent`), 'Bad Bunny');
-    await ui(`document.querySelectorAll('#orders-table tbody tr')[2].click()`);
-    results.orderDetail = await waitFor(() => ui(`(() => {
-      const d = document.querySelector('#order-detail');
-      return !d.hidden && [...d.querySelectorAll('dt')].map((dt) => dt.textContent + '=' + dt.nextElementSibling.querySelector('span').textContent);
-    })()`), 'order details');
-    assert.ok(results.orderDetail.includes('Order Id=700000001'), JSON.stringify(results.orderDetail));
-    assert.ok(results.orderDetail.includes('Total=$241.00'));
-    assert.ok(results.orderDetail.includes('Auto Fulfill=Yes'), 'fields outside the headline groups are shown too');
-    await ui(`document.head.append(Object.assign(document.createElement('style'), { textContent: '*{animation:none!important}' }))`);
+    // The portal was asked once for the whole page of orders, and its facts are on the order.
+    assert.deepEqual(portalRequests.at(-1), { ids: '99999,9000,9001,9002,99998', key: 'portal-e2e-key' });
+    // Confirm is offered as in the portal, and is off for an order flagged there.
+    await waitFor(() => ui(`[...document.querySelectorAll('#orders-table tbody [data-confirm]')].map((b) => b.disabled).join()`).then((v) => v === 'false,false,true,false,false'), 'Confirm off for the flagged order');
     await ui(`document.head.append(Object.assign(document.createElement('style'), { textContent: '*{animation:none!important}' }))`);
     await new Promise((resolve) => setTimeout(resolve, 300));
     fs.writeFileSync(path.join(outDir, 'orders.png'), (await win.webContents.capturePage()).toPNG());
 
-    // Search asks for a profile first, then opens the event on Ticketmaster in that profile's tab.
+    // The whole row opens an order: it is pinned on the note over the tabs, and the page goes away.
     const tabsBefore = await ui(`document.querySelectorAll('.tab').length`);
-    await ui(`document.querySelector('#order-detail [data-search]').click()`);
-    await waitFor(() => ui(`document.querySelector('#orders-sheet').hidden && !document.querySelector('#profile-picker-menu').hidden && !document.querySelector('#picker-search-context').hidden`), 'profile asked first');
-    assert.match(await ui(`document.querySelector('#picker-search-event').textContent`), /^Lakers vs Celtics — .*2026/);
-    assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore, 'no tab until a profile is picked');
-    // Esc cancels without opening anything.
-    await ui(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-    await waitFor(() => ui(`document.querySelector('#profile-picker-menu').hidden`), 'picker closed');
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore, 'cancelled search opens no tab');
-    // Search again and pick Bravo.
+    const addressBefore = await ui(`document.querySelector('#address').value`);
+    await ui(`document.querySelectorAll('#orders-table tbody tr')[2].click()`);
+    await waitFor(() => ui(`document.querySelector('#orders-sheet').hidden && !orderSection.hidden && orderSection.querySelector('#order-title').textContent === 'Order #700000001'`), 'the order pinned on the note');
+    await waitFor(() => ui(`[...orderSection.querySelectorAll('.pd-actions button')].map((b) => b.textContent).join()`).then((v) => v === 'Open event,⧉ Link,Confirm,↻'), 'Open event and the link on the note');
+    assert.equal(await ui(`orderSection.querySelector('#order-unpin').hidden`), false);
+    // Open event opens it in the tab in front, not a new one.
+    await ui(`orderSection.querySelector('[data-action="open-event"]').click()`);
+    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/1'`), 'the event in the tab in front');
+    assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore);
+    // It stays until its × is pressed.
+    await ui(`orderSection.querySelector('#order-unpin').click()`);
+    await waitFor(() => ui(`orderSection.hidden`), 'the pinned order closed');
+    await run('navigate', addressBefore);
+    await waitFor(() => ui(`document.querySelector('#address').value === ${JSON.stringify(addressBefore)}`), 'back where it was');
+    // Open: an order whose tickets no profile of ours holds asks for a profile, like Search.
     await ui(`document.querySelector('#orders-open').click()`);
-    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 4`), 'orders again');
-    await ui(`document.querySelectorAll('#orders-table tbody [data-search]')[2].click()`);
-    await waitFor(() => ui(`!document.querySelector('#picker-search-context').hidden`), 'profile asked again');
-    await ui(`(() => { const s = document.querySelector('#profile-search'); s.value = 'bravo'; s.dispatchEvent(new Event('input')); })()`);
-    await waitFor(() => ui(`document.querySelectorAll('#profile-results li[data-id]').length === 1`), 'bravo in picker');
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders again');
+    assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody [data-open]')].map((b) => b.textContent)`), ['Open', 'Open', 'Open as Bravo', 'Open', 'Open']);
+    await ui(`document.querySelector('#orders-table tbody [data-open="99999"]').click()`);
+    await waitFor(() => ui(`!document.querySelector('#picker-search-context').hidden`), 'profile asked for an order nobody holds');
+    await ui(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await waitFor(() => ui(`document.querySelector('#profile-picker-menu').hidden`), 'picker closed again');
+    // Open asks the same question for an order whose event page is known, and the question stays open: the
+    // click that opened it is not a click outside the picker. The picked profile's tab then opens on the event page.
+    await ui(`document.querySelector('#orders-open').click()`);
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders for the details');
+    await ui(`document.querySelector('#orders-table tbody [data-open="99998"]').click()`);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(await ui(`!document.querySelector('#profile-picker-menu').hidden && !document.querySelector('#picker-search-context').hidden`), true, 'the profile question stays open');
     await ui(`document.querySelector('#profile-results li[data-id]').click()`);
-    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBefore + 1}`), 'search tab opened');
+    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/2'`), 'the event page in the picked profile\'s tab');
+    assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore + 1);
+    await run('closeTab');
+    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBefore}`), 'that event tab closed');
+    // Bravo holds tickets in this order's section (says the portal): one click opens the event page the
+    // portal knows, signed in as Bravo, with no profile question.
+    await ui(`document.querySelector('#orders-open').click()`);
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders once more');
+    await ui(`document.querySelector('#orders-table tbody [data-open="9001"]').click()`);
+    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBefore + 1}`), 'event tab opened');
+    assert.equal(await ui(`document.querySelector('#picker-search-context').hidden`), true, 'no profile question when we hold the tickets');
     // The per-tab hover tooltip was removed; the selected tab's profile now shows in the picker label
     // and its URL in the address bar (see app.js renderProfilePanel / the #address binding).
-    await waitFor(() => ui(`document.querySelector('.picker-label').textContent === 'Bravo'`), 'search tab uses the picked profile');
-    results.searchTab = await waitFor(() => ui(`document.querySelector('#address').value`), 'search tab url');
-    assert.equal(results.searchTab, 'https://www.ticketmaster.com/search?q=Lakers+vs+Celtics&startDate=2026-12-01&endDate=2026-12-01');
+    await waitFor(() => ui(`document.querySelector('.picker-label').textContent === 'Bravo'`), 'the event tab uses the profile holding the tickets');
+    results.searchTab = await waitFor(() => ui(`document.querySelector('#address').value`), 'event tab url');
+    assert.equal(results.searchTab, 'https://e2e.ticketmaster.com/event/1', 'the event page comes from the portal');
     results.searchNote = await waitFor(() => ui(`document.querySelector('#note').value`), 'order details in the tab note');
     assert.equal(results.searchNote, 'Lakers vs Celtics\nVenue: Crypto.com Arena\nDate: 2026-12-01 7:30 PM\nSec 112 · Row F · Qty 2\nOrder #700000001 (viagogo)');
+
+    // The tab carries its order: a note over the page shows it at once, then adds the customer, who the
+    // tickets go to, the seats and what the portal knows, without a click.
+    const orderPanel = () => ui(`(() => {
+      const section = orderSection;
+      if (section.hidden) return null;
+      return {
+        title: section.querySelector('#order-title').textContent,
+        status: section.querySelector('.status-pill').textContent,
+        issue: section.querySelector('.order-issue')?.textContent ?? null,
+        rows: Object.fromEntries([...section.querySelectorAll('.pd-row')].map((row) => [row.querySelector('.pd-label').textContent, row.querySelector('.pd-value').value])),
+      };
+    })()`);
+    results.orderPanel = await waitFor(async () => { const shown = await orderPanel(); return shown?.rows['4 tix'] && shown; }, 'the order in the side panel');
+    // The note is a window of its own over the page, so the order takes no room from the profile in
+    // the side panel. It is as tall as what it shows and folds down to its title.
+    const note = BrowserWindow.getAllWindows().find((w) => w !== win);
+    assert.ok(note?.isVisible() && note.getParentWindow() === win, 'the order note floats over the window');
+    assert.equal(await ui(`orderSection.ownerDocument !== document && !document.querySelector('#order-section')`), true, 'the order is on the note, not in the side panel');
+    // As tall as what it shows, or 80% of the window when that is shorter: the note then scrolls inside.
+    const [, noteOpen] = note.getContentSize();
+    const wanted = await ui(`Math.ceil(orderSection.querySelector('.note-head').getBoundingClientRect().height + orderSection.querySelector('#order-rows').scrollHeight)`);
+    assert.ok(noteOpen > 200 && Math.abs(noteOpen - Math.min(wanted, Math.round(win.getContentSize()[1] * 0.8))) <= 1, `note height ${noteOpen} for ${wanted} of content`);
+    await ui(`orderSection.querySelector('#order-fold').click()`);
+    await waitFor(() => note.getContentSize()[1] < 60, 'the folded note is only its title');
+    await ui(`orderSection.querySelector('#order-fold').click()`);
+    await waitFor(() => note.getContentSize()[1] === noteOpen, 'the note opened again');
+    // A dialog covers the tab, so its note steps aside with it and comes back after.
+    await ui(`document.querySelector('#settings-open').click()`);
+    await waitFor(() => !note.isVisible(), 'no note over Settings');
+    await ui(`document.querySelector('#settings-close').click()`);
+    await waitFor(() => note.isVisible(), 'the note back over the page');
+    fs.writeFileSync(path.join(outDir, 'order-note.png'), (await note.webContents.capturePage()).toPNG());
+    const { When: orderWhen, ...orderRows } = results.orderPanel.rows;
+    assert.match(orderWhen, /2026/);
+    assert.deepEqual({ ...results.orderPanel, rows: orderRows }, {
+      title: 'Order #700000001', status: 'Invoiced', issue: 'Flagged: Seats split across rows',
+      rows: {
+        Event: 'Lakers vs Celtics', Venue: 'Crypto.com Arena', Section: '112', Row: 'F', Seats: '5, 6', Qty: '2',
+        'Event link': 'https://e2e.ticketmaster.com/event/1', 'Order #': '700000001', 'Send to': 'buyer@example.com',
+        '6 tix': 'stranger@example.com', '4 tix': 'bob@example.com',
+      },
+    });
+    assert.deepEqual(portalRequests.at(-1), { ids: '9001', key: 'portal-e2e-key' });
+    fs.writeFileSync(path.join(outDir, 'order-panel.png'), (await win.webContents.capturePage()).toPNG());
+    assert.equal(await ui(`orderSection.querySelector('[data-action="confirm-order"]').disabled`), true, 'a flagged order cannot be confirmed from the note either');
+    // It keeps itself current: a status change in Automatiq shows up by itself.
+    SYNC_ORDERS.find((o) => o.id === 9001).status = 'problem';
+    await waitFor(async () => (await orderPanel())?.status === 'Problem', 'the new status without a click', 40000);
+    SYNC_ORDERS.find((o) => o.id === 9001).status = 'invoiced';
+    // Wherever the tab has wandered, the panel's Open event brings it back to the event page.
+    await run('navigate', 'http://fleet-e2e.example/login');
+    await waitFor(() => ui(`document.querySelector('#address').value.endsWith('/login')`), 'the order tab elsewhere');
+    await ui(`orderSection.querySelector('[data-action="open-event"]').click()`);
+    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/1'`), 'the event page from the portal');
+    assert.equal((await orderPanel()).title, 'Order #700000001', 'the order stays with the tab as it moves on');
+
     await run('closeTab');
+    await waitFor(() => !note.isVisible(), 'a tab without an order has no note');
+
+    // Confirm, as in the portal: it asks first, tells Automatiq, and the confirmed order leaves the list.
+    await ui(`document.querySelector('#orders-open').click()`);
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders before confirming');
+    await ui(`window.confirmAsked = []; window.confirm = (text) => { window.confirmAsked.push(text); return window.confirmAsked.length > 1; }; 0`);
+    const clickConfirm = () => ui(`document.querySelector('#orders-table tbody [data-confirm="9002"]').click()`);
+    // One click, or a double-click, only arms the button.
+    await clickConfirm();
+    await clickConfirm();
+    assert.deepEqual(await ui(`[document.querySelector('#orders-table tbody [data-confirm="9002"]').textContent, window.confirmAsked.length]`), ['Click again', 0]);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await clickConfirm();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(SYNC_ORDERS.find((o) => o.id === 9002).status, 'invoiced', 'answering No confirms nothing');
+    await clickConfirm();
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await clickConfirm();
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 4`), 'the confirmed order leaves the list');
+    assert.equal(SYNC_ORDERS.find((o) => o.id === 9002).status, 'confirmed');
+    assert.match(await ui('window.confirmAsked[1]'), /^Confirm order #700000002\?[\s\S]*Sec 112 · Row F · Qty 2[\s\S]*cannot be undone here/);
+    assert.deepEqual(syncRequests.filter((r) => r.path.endsWith('/confirm')).map((r) => [r.path, r.company, r.token]), [['/sync/api/orders/9002/confirm', '4242', 'sync-test-token']]);
+    await ui(`document.querySelector('#orders-close').click()`);
     await waitFor(() => pageViews().some((v) => v.getVisible()), 'page visible after orders');
+
+    // The Orders page kept as a tab: Settings turns it on, and from then main asks Automatiq every few seconds.
+    await ui(`window.alarms = 0; window.AudioContext = class { constructor() { window.alarms += 1; } }; 0`);
+    assert.equal(await ui(`document.querySelector('#orders-tab').hidden`), true, 'no Orders tab until it is turned on');
+    await ui(`document.querySelector('#setting-orders-page').click()`);
+    await waitFor(() => ui(`!document.querySelector('#orders-tab').hidden && document.querySelector('#orders-count').textContent === '4'`), 'the Orders tab with its count');
+    // Wait for its first live answer: the orders already waiting then are not news.
+    await waitFor(() => ui(`document.querySelector('#orders-live').textContent.startsWith('● Live')`), 'the first live answer');
+    assert.equal(syncRequests.at(-1).query.status, 'invoiced,pending,problem');
+    // Orders already waiting when it starts are not news.
+    assert.deepEqual(await ui(`[window.alarms, document.querySelector('#orders-tab').classList.contains('attention')]`), [0, false]);
+    // A new sale: the count, the alarm and the tab's pulse, with no click.
+    SYNC_ORDERS.unshift({ ...SYNC_ORDERS[5], id: 99997, order_id: '799999997', status: 'invoiced', event_name: 'Coldplay', order_date: new Date().toISOString().slice(0, 19) });
+    await waitFor(() => ui(`document.querySelector('#orders-count').textContent === '5'`), 'the new order counted by itself', 25000);
+    assert.deepEqual(await ui(`[window.alarms, document.querySelector('#orders-tab').classList.contains('attention'), document.querySelector('#order-ack').hidden, document.querySelector('#order-ack-text').textContent]`),
+      [1, true, false, 'New order #799999997: Coldplay · Sec 112 · Qty 2']);
+    assert.deepEqual(notifications.at(-1), { title: 'New order #799999997', body: 'Coldplay · Sec 112 · Qty 2' });
+    assert.equal(await ui(`document.querySelector('#orders-open').hidden`), true, 'the tab replaces the toolbar button');
+    // Nobody has acknowledged it, so it rings again.
+    await waitFor(() => ui(`window.alarms === 2`), 'the alarm repeating until acknowledged', 25000);
+    // Its page opens under the tab strip, already current, and the tabs stay in reach.
+    await ui(`document.querySelector('#orders-tab').click()`);
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'the Orders page from its tab');
+    assert.deepEqual(await ui(`(() => {
+      const tab = document.querySelector('#orders-tab');
+      const top = document.querySelector('#orders-sheet').getBoundingClientRect().top;
+      return [document.querySelector('#orders-table tbody tr .event strong').textContent, tab.getAttribute('aria-selected'), tab.classList.contains('attention'),
+        top > 0 && Math.abs(top - document.querySelector('#tab-strip').getBoundingClientRect().bottom) < 1];
+    })()`), ['Coldplay', 'true', false, true]);
+    await new Promise((resolve) => setTimeout(resolve, 300)); // let the page paint before its picture
+    fs.writeFileSync(path.join(outDir, 'orders-page.png'), (await win.webContents.capturePage()).toPNG());
+    // Opening the page does not silence it: only Acknowledge does.
+    await ui(`document.querySelector('#order-ack-btn').click()`);
+    const rungAtAck = await ui('window.alarms');
+    assert.equal(await ui(`document.querySelector('#order-ack').hidden`), true);
+    // Live while it is open: an order that stops needing anyone leaves by itself.
+    SYNC_ORDERS.find((o) => o.id === 99997).status = 'confirmed';
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 4`), 'the list following Automatiq by itself', 25000);
+    assert.match(await ui(`document.querySelector('#orders-live').textContent`), /^● Live · \d/);
+    // An order whose event page is known offers its link to copy. What main writes is caught here
+    // instead of read back: a sandboxed test run has no clipboard, and yours is left alone.
+    assert.equal(await ui(`document.querySelectorAll('#orders-table tbody [data-copy-link]').length`), 2);
+    const copied = [];
+    const { writeText } = clipboard;
+    clipboard.writeText = (text) => { copied.push(text); };
+    await ui(`document.querySelector('#orders-table tbody [data-copy-link]').click()`);
+    await waitFor(() => copied.length, 'the event link copied');
+    clipboard.writeText = writeText;
+    assert.deepEqual(copied, ['https://e2e.ticketmaster.com/event/1']);
+    assert.equal(await ui(`document.querySelector('#orders-table tbody [data-copy-link]').textContent`), '✓ Copied');
+    // Going to a tab leaves the page; its tab stays in the strip.
+    await ui(`document.querySelector('#tabs .tab[aria-selected="true"]').click()`);
+    await waitFor(() => pageViews().some((v) => v.getVisible()), 'a tab click leaves the Orders page');
+    assert.deepEqual(await ui(`[document.querySelector('#orders-sheet').hidden, document.querySelector('#orders-tab').hidden]`), [true, false]);
+    // The alarm has its own switch: off, a new order still shows on the tab but makes no sound.
+    await ui(`document.querySelector('#setting-order-alarm').click()`);
+    await waitFor(() => ui(`window.fleet.getUpdateInfo().then((info) => info.settings.orderAlarm === false)`), 'the alarm switched off');
+    SYNC_ORDERS.unshift({ ...SYNC_ORDERS[5], id: 99996, order_id: '799999996', status: 'problem', event_name: 'Adele' });
+    await waitFor(() => ui(`document.querySelector('#orders-tab').classList.contains('attention')`), 'a new order with the alarm off', 25000);
+    assert.equal(await ui('window.alarms'), rungAtAck, 'Acknowledge stopped the alarm, and it makes no sound when switched off');
+    assert.equal(await ui(`document.querySelector('#order-ack').hidden`), false, 'the new order still needs acknowledging');
+    await ui(`document.querySelector('#order-ack-btn').click()`);
+    await ui(`document.querySelector('#order-alarm-test').click()`);
+    assert.equal(await ui('window.alarms'), rungAtAck + 1, 'the Settings button sounds the alarm to try it');
+    await waitFor(() => notifications.at(-1).title === 'TabSolo order alarm', 'the test notification');
+    // Turned off, the tab goes and so does the polling.
+    SYNC_ORDERS.splice(0, 2);
+    await ui(`document.querySelector('#setting-orders-page').click()`);
+    await waitFor(() => ui(`document.querySelector('#orders-tab').hidden`), 'the Orders tab gone');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const requestsAfterOff = syncRequests.length;
+    await new Promise((resolve) => setTimeout(resolve, 11000));
+    assert.equal(syncRequests.length, requestsAfterOff, 'no polling once the Orders page is off');
 
     // Home: back to the start page (this tab's profile has no homepage).
     await run('navigate', 'http://fleet-e2e.example/login');
@@ -741,7 +963,11 @@ app.whenReady().then(async () => {
     console.log(JSON.stringify({ ok: true, ...results }, null, 2));
     app.exit(0);
   } catch (error) {
-    console.error(JSON.stringify({ ok: false, error: error.message, results, requests }, null, 2));
+    // What was on screen when it failed: an open dialog hides the page and explains many a timeout.
+    // `ui` lives inside the try, so the window is found again here; the order note is a child window, the app window is not.
+    const appWindow = BrowserWindow.getAllWindows().find((w) => !w.getParentWindow());
+    const screen = await (async () => appWindow.webContents.executeJavaScript(`({ dialogs: MODALS.filter((s) => !document.querySelector(s).hidden), ordersTab: !document.querySelector('#orders-tab').hidden, focused: document.hasFocus() })`))().catch(() => null);
+    console.error(JSON.stringify({ ok: false, error: error.message, at: error.stack?.split('\n').find((line) => line.includes('e2e.electron.js'))?.trim(), screen, results, requests }, null, 2));
     app.exit(1);
   }
 });
