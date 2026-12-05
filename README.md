@@ -61,8 +61,12 @@ an embedded browser. Complete any human-verification challenge yourself. If logi
 try the site's supported browser or contact its support. Start sign-in from the site's own
 homepage rather than reusing an old OAuth authorization URL.
 
-Browser identity updates are scoped to cross-origin frames, so workers and sign-in popups are
-not paused during startup. New tabs also load when proxy-clock matching is disabled.
+Browser identity updates are scoped to cross-origin frames and never pause target startup.
+Frame identity and clock updates are best-effort after attachment, rather than blocking page
+loading. New tabs also load when proxy-clock matching is disabled.
+Sign-in popups adopt Chromium's existing page instead of creating a replacement, preserving
+their opener connection, session and proxy. Their identity and clock settings are applied after
+the initial load completes.
 
 ## Install
 

@@ -1119,7 +1119,7 @@ function createTab({ url = config.startURL, opener = null, after = null, select 
     timezone: null,
     pageZone: null,
     profileId: inActiveGroup(findProfile(profileId)) ? profileId : null,
-    popup, // a window.open: Chromium's web preferences for it, and Chromium loads the page itself
+    popup, // a window.open: adopt Chromium's existing WebContents to retain its opener
   };
   let ready = Promise.resolve();
   const profile = opener || fixedPartition ? null : findProfile(tab.profileId);
@@ -1152,11 +1152,11 @@ function createTab({ url = config.startURL, opener = null, after = null, select 
   else tabs.splice(anchor + 1, 0, tab);
 
   if (popup) {
-    pushPageUA(tab.view.webContents);
-    preparePageClock(tab).catch(() => {});
-  } else {
-    loadWhenReady(tab, ready, url);
-  }
+    tab.view.webContents.once('did-finish-load', () => {
+      pushPageUA(tab.view.webContents);
+      preparePageClock(tab).catch((error) => notify(`Popup clock setup failed: ${error.message}`));
+    });
+  } else loadWhenReady(tab, ready, url);
   if (select) selectTab(tab.id);
   else sendState();
   return tab;
@@ -1483,8 +1483,9 @@ function maybeInjectSeatMatcher(tab, url) {
 
 function createView(tab) {
   const view = new WebContentsView({
+    ...(tab.popup?.webContents ? { webContents: tab.popup.webContents } : {}),
     webPreferences: {
-      ...(tab.popup ?? {}),
+      ...(tab.popup?.webPreferences ?? {}),
       partition: tab.partition,
       sandbox: true,
       contextIsolation: true,
@@ -1699,9 +1700,9 @@ function createView(tab) {
     // Pages may only open web pages: a popup loads through the main process, which would otherwise let
     // a site open file: or other local URLs it can't navigate to itself.
     if (!/^(https?:|about:blank$)/i.test(url)) return { action: 'deny' };
-    // The popup is a tab in the opener's session, but Chromium opens and navigates it itself, so
-    // window.opener and postMessage keep working (sign-in and payment pop-ups talk back to their page).
-    return { action: 'allow', createWindow: (options) => createTab({ url, opener: tab, after: tab, popup: options.webPreferences ?? {} }).view.webContents };
+    // The supplied WebContents already owns the navigation and opener. Replacing it strands the
+    // original navigation; starting another load loses window.opener.
+    return { action: 'allow', createWindow: (options) => createTab({ url, opener: tab, after: tab, popup: options }).view.webContents };
   });
   contents.on('before-input-event', (event, input) => {
     // Electron menus don't see Ctrl+Tab while a page has focus on Windows.
@@ -1829,7 +1830,7 @@ function attachPageDebugger(contents) {
 // Google Chrome, with Chromium's own platform version, architecture and bitness (read once from a hidden
 // page, so they are exactly what this build would say). The override reaches the page's workers by
 // itself; cross-origin iframes are separate debugger targets, so each is attached as it appears and given
-// the same user agent and the tab's clock.
+// the same user agent and the tab's clock without pausing their startup.
 const UA_HINTS = ['architecture', 'bitness', 'model', 'platform', 'platformVersion', 'wow64', 'formFactors'];
 const asBrands = (list) => list.map(([brand, version]) => ({ brand, version }));
 let uaMetadata = null;
@@ -1859,7 +1860,7 @@ function loadUAMetadata() {
 }
 
 const AUTO_ATTACH = {
-  autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+  autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
   filter: [{ type: 'iframe' }, { exclude: true }],
 };
 const uaOverride = () => ({ userAgent: CLEAN_USER_AGENT, userAgentMetadata: uaMetadata });
@@ -1871,15 +1872,13 @@ function pushPageUA(contents) {
   contents.debugger.sendCommand('Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
 }
 
-/** A cross-origin iframe, paused as a new debugger target, gets the tab's user agent and clock, then runs. */
+/** Applies identity and clock settings to a running cross-origin frame. */
 // shortcut: a frame keeps the clock it was given even if the tab's zone changes later, until it navigates; track child sessions if that shows.
 function prepareChildTarget(tab, contents, params) {
   const send = (method, args) => contents.debugger.sendCommand(method, args, params.sessionId).catch(() => {});
   send('Target.setAutoAttach', AUTO_ATTACH);
   if (uaMetadata) send('Emulation.setUserAgentOverride', uaOverride());
   if (tab.pageZone) send('Emulation.setTimezoneOverride', { timezoneId: tab.pageZone });
-  // Commands are ordered; waiting for override replies can strand a target that is still paused.
-  send('Runtime.runIfWaitingForDebugger', {});
 }
 
 /** Applies `zone` ('' = this computer's clock) to one page. Resolves false if Chromium rejects it. */

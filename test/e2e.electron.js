@@ -966,6 +966,13 @@ app.whenReady().then(async () => {
     await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBeforePopups + 1}`), 'web popup opens as a tab');
     const popup = await waitFor(() => pageViews().map((v) => v.webContents).find((wc) => wc.getURL().endsWith('/popup') && !wc.isLoading()), 'popup page');
     assert.equal(await popup.executeJavaScript('window.opener !== null'), true, 'the popup can talk to the page that opened it');
+    assert.equal(popup.session, page.session, 'popup stays in its opener session');
+    assert.equal(await popup.executeJavaScript('document.cookie'), await page.executeJavaScript('document.cookie'), 'popup retains login cookies');
+    assert.equal(requests.findLast((r) => r.path === '/popup').user, deltaUser, 'popup uses the opener proxy');
+    const popupPreferences = popup.getLastWebPreferences();
+    assert.equal(popupPreferences.sandbox, true, 'popup remains sandboxed');
+    assert.equal(popupPreferences.contextIsolation, true, 'popup keeps context isolation');
+    assert.equal(popupPreferences.nodeIntegration, false, 'popup cannot access Node');
     await run('closeTab');
 
     // Native APIs apply on reload without replacing the account session or its proxy.
