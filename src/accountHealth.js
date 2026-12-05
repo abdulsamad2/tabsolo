@@ -10,6 +10,8 @@
 // a hostname pattern and either a `cookieHints` list (presence of named cookies) or a `textHints`
 // list (substrings expected on the signed-in page). A hit on EITHER satisfies 'in'.
 
+const { requestVia } = require('./request');
+
 const HOST_RULES = [
   {
     host: /(^|\.)ticketmaster\.com$/i,
@@ -45,9 +47,10 @@ function pickRule(url) {
 /**
  * Checks one profile against its homepage host (or the first rule whose host matches). Returns
  * { profileId, status: 'in' | 'out' | 'unknown', reason, at }. `session` is the Electron session
- * fromPartition for that profile so cookies flow naturally.
+ * fromPartition for that profile so cookies flow naturally; `proxy` is that session's proxy, whose
+ * login the probe request must answer itself.
  */
-async function checkAccount(profile, electronSession) {
+async function checkAccount(profile, electronSession, proxy = null) {
   const now = Date.now();
   const rule = profile.url ? pickRule(profile.url) : null;
   if (!rule) return { profileId: profile.id, status: 'unknown', reason: 'no rule for this site', at: now };
@@ -59,20 +62,9 @@ async function checkAccount(profile, electronSession) {
       return { profileId: profile.id, status: 'in', reason: 'session cookie present', at: now };
     }
     // Second line: fetch the probe URL (short timeout) and sniff text markers.
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    let response;
-    try {
-      response = await electronSession.fetch(rule.probeURL, {
-        signal: controller.signal,
-        credentials: 'include',
-        redirect: 'follow',
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+    const response = await requestVia(electronSession, rule.probeURL, proxy, 8000);
     const finalURL = String(response.url ?? '').toLowerCase();
-    const text = (await response.text()).slice(0, 20000).toLowerCase();
+    const text = response.text.slice(0, 20000).toLowerCase();
     if (rule.loggedOutHints?.some((h) => finalURL.includes(h.toLowerCase()))) {
       return { profileId: profile.id, status: 'out', reason: 'redirected to login URL', at: now };
     }
@@ -89,10 +81,10 @@ async function checkAccount(profile, electronSession) {
 }
 
 /**
- * Checks every profile in parallel but bounded. The caller supplies a session resolver so this
- * module doesn't need to import electron directly (easier to test).
+ * Checks every profile in parallel but bounded. The caller supplies a session resolver (and a
+ * proxy resolver for sessions behind an authenticated proxy).
  */
-async function checkAll(profiles, sessionFor, { concurrency = 4 } = {}) {
+async function checkAll(profiles, sessionFor, { concurrency = 4, proxyFor = () => null } = {}) {
   const queue = profiles.slice();
   const results = [];
   const runners = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
@@ -100,7 +92,7 @@ async function checkAll(profiles, sessionFor, { concurrency = 4 } = {}) {
       const profile = queue.shift();
       const ses = sessionFor(profile);
       if (!ses) { results.push({ profileId: profile.id, status: 'unknown', reason: 'no session', at: Date.now() }); continue; }
-      results.push(await checkAccount(profile, ses));
+      results.push(await checkAccount(profile, ses, proxyFor(profile)));
     }
   });
   await Promise.all(runners);

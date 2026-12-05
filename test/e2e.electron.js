@@ -222,7 +222,18 @@ const CHECKOUT_FORM = `<title>{user}</title><form>
 async function waitFor(check, label, timeout = 15000) {
   const start = Date.now();
   while (Date.now() - start < timeout) {
-    const value = await check();
+    let timer;
+    let value;
+    try {
+      value = await Promise.race([
+        check(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeout - (Date.now() - start));
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -498,7 +509,20 @@ app.whenReady().then(async () => {
     // The page never stops loading (its iframe hangs), so read it without waiting for the load to end.
     await run('navigate', 'https://e2e.ticketmaster.com/event/1');
     await waitFor(() => loginTab.getURL() === 'https://e2e.ticketmaster.com/event/1', 'the seat map');
-    const seatPage = (code) => loginTab.mainFrame.executeJavaScript(code);
+    // The fixture deliberately keeps an iframe loading; evaluate without waiting for load completion.
+    const seatPage = (code) => loginTab.debugger.sendCommand('Runtime.evaluate', {
+      expression: code, awaitPromise: true, returnByValue: true,
+    }).then(({ result, exceptionDetails }) => {
+      if (exceptionDetails) throw new Error(result.description || exceptionDetails.text);
+      return result.value;
+    });
+    // Every page and its workers say Google Chrome (Electron alone would say Chromium) with a clean user agent.
+    results.identity = await waitFor(() => seatPage(`new Promise((done, reject) => {
+      const w = new Worker(URL.createObjectURL(new Blob(['postMessage(navigator.userAgentData.brands.map((b) => b.brand))'], { type: 'text/javascript' })));
+      w.onerror = (e) => reject(new Error(e.message));
+      w.onmessage = (e) => { w.terminate(); done({ page: navigator.userAgentData.brands.map((b) => b.brand), worker: e.data, ua: navigator.userAgent }); };
+    })`), 'the page identity');
+    assert.ok(results.identity.page.includes('Google Chrome') && results.identity.worker.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
     const seatColours = () => seatPage(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
     const green = ['#1a9850', 'rgb(26, 152, 80)'];
@@ -938,9 +962,49 @@ app.whenReady().then(async () => {
     await page.executeJavaScript(`window.open('file:///etc/hosts'); window.open('chrome://settings')`, true);
     await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBeforePopups, 'file: popups are refused');
-    await page.executeJavaScript(`window.open('http://fleet-e2e.example/popup')`, true);
+    await page.executeJavaScript(`window.open('http://fleet-e2e.example/popup'); 0`, true); // a Window can't be returned to the test
     await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBeforePopups + 1}`), 'web popup opens as a tab');
+    const popup = await waitFor(() => pageViews().map((v) => v.webContents).find((wc) => wc.getURL().endsWith('/popup') && !wc.isLoading()), 'popup page');
+    assert.equal(await popup.executeJavaScript('window.opener !== null'), true, 'the popup can talk to the page that opened it');
     await run('closeTab');
+
+    // Native APIs apply on reload without replacing the account session or its proxy.
+    const nativePixels = `(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 4;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ff0000';
+      ctx.fillRect(0, 0, 4, 4);
+      return [...ctx.getImageData(0, 0, 4, 4).data];
+    })()`;
+    const redPixels = Array.from({ length: 16 }, () => [255, 0, 0, 255]).flat();
+    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'existing API modifications remain the default');
+    const cookieBeforeNative = await signin.executeJavaScript('document.cookie');
+    const proxyBeforeNative = requests.at(-1).user;
+    await ui(`document.querySelector('#settings-open').click()`);
+    await ui(`document.querySelector('#setting-native-apis').click()`);
+    await waitFor(() => ui(`window.fleet.getUpdateInfo().then((info) => info.settings.nativePageAPIs === true)`), 'native APIs enabled');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8')).nativePageAPIs, true, 'compatibility preference persisted');
+    await ui(`document.querySelector('#settings-close').click()`);
+    await run('reload');
+    await waitFor(() => !signin.isLoading(), 'native sign-in reload');
+    assert.deepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'canvas rendering and readback stay unmodified');
+    assert.equal(await signin.executeJavaScript(`(() => {
+      const buffer = new AudioBuffer({ length: 128, sampleRate: 44100 });
+      return [...buffer.getChannelData(0)].every((sample) => sample === 0);
+    })()`), true, 'audio buffers stay unmodified');
+    assert.equal(await signin.executeJavaScript('document.cookie'), cookieBeforeNative, 'reload keeps login cookies');
+    assert.equal(requests.at(-1).user, proxyBeforeNative, 'reload keeps the proxy');
+    assert.deepEqual(await signin.executeJavaScript(`new Promise((resolve) => {
+      const frame = document.createElement('iframe');
+      frame.onload = () => { resolve(frame.contentWindow.eval(${JSON.stringify(nativePixels)})); frame.remove(); };
+      frame.src = '/login';
+      document.body.append(frame);
+    })`), redPixels, 'subframes also keep native APIs');
+    await ui(`window.fleet.saveSettings({ nativePageAPIs: false })`);
+    await run('reload');
+    await waitFor(() => !signin.isLoading(), 'compatibility disabled reload');
+    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'disabling compatibility restores existing behavior');
 
     // Groups never mix: an account moved to another group is signed out of its tab.
     await waitFor(() => ui(`document.querySelector('.picker-label')?.textContent === 'Delta'`), 'delta tab selected');

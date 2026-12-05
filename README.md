@@ -48,6 +48,22 @@ Pick a source on the launch screen:
 HTTP(S) proxies support usernames and passwords. SOCKS5 proxies work without authentication
 (Chromium can't authenticate to SOCKS5).
 
+## Login compatibility
+
+If a login page fails to render or respond, enable **Settings → Browsing → Native page APIs
+(login compatibility)**, then reload the affected tab. This optional setting is saved across
+restarts and disables injected page API modifications (including canvas, audio and iframe
+overrides) in all tabs and frames. Cookies, session isolation, proxies and clipboard support are
+preserved; browser identity and proxy-clock settings are unchanged. It is off by default.
+
+This is not an anti-bot bypass and cannot guarantee that Ticketmaster or another site accepts
+an embedded browser. Complete any human-verification challenge yourself. If login still fails,
+try the site's supported browser or contact its support. Start sign-in from the site's own
+homepage rather than reusing an old OAuth authorization URL.
+
+Browser identity updates are scoped to cross-origin frames, so workers and sign-in popups are
+not paused during startup. New tabs also load when proxy-clock matching is disabled.
+
 ## Install
 
 Download the latest build from [Releases](https://github.com/abdulsamad2/tabsolo/releases/latest):

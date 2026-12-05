@@ -1,6 +1,7 @@
 'use strict';
 
-// Patches the page's main world before any page script runs. Each frame of each WebContentsView loads
+// Unless native-page compatibility is enabled, patches the page's main world before page scripts run.
+// Each frame of each WebContentsView loads
 // this preload (webPreferences.nodeIntegrationInSubFrames = true in main.js), so iframes get the same
 // stealth as the top document — bot.sannysoft's HEADCHR_IFRAME check reads window.chrome on iframes.
 //
@@ -75,16 +76,12 @@ const seedRaw = seedArg ? seedArg.slice('--fleet-seed='.length) : '1';
 // Format gate so a future refactor that pipes a non-hex source (profile name, env var) into the
 // seed can't turn this inline interpolation into webFrame.executeJavaScript string injection.
 const seedHex = /^[0-9a-f]{1,16}$/i.test(seedRaw) ? seedRaw : '1';
-// The Sec-CH-UA brand list main.js puts on every request, base64 JSON of [[brand, version], ...].
-const brandsArg = process.argv.find((a) => typeof a === 'string' && a.startsWith('--fleet-brands='));
-const brandsRaw = brandsArg ? brandsArg.slice('--fleet-brands='.length) : '';
-const brandsB64 = /^[A-Za-z0-9+/=]*$/.test(brandsRaw) ? brandsRaw : '';
 
-webFrame.executeJavaScript(`
+// Read on every navigation, including subframes, so changing the setting only needs a reload.
+// The isolated-world bridges above stay available in either mode.
+if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScript(`
   (() => {
     const SEED = parseInt('${seedHex}', 16) || 1;
-    let BRANDS = [];
-    try { BRANDS = JSON.parse(atob('${brandsB64}')).map(([brand, version]) => ({ brand, version: String(version) })); } catch (_) {}
     // ----- Native-looking toString plumbing -----------------------------------------------------
     // Chrome's getters stringify as "function get <name>() { [native code] }". A naive patch leaves
     // our fake getters as "() => false", which fp-collect prints under navigatorPrototype and uses as
@@ -99,6 +96,23 @@ webFrame.executeJavaScript(`
     // A page can fetch a pristine Function.prototype.toString from a blank iframe and apply it to our
     // fakes, so every same-origin realm gets the same masking proxy (built from that realm's own
     // toString, so it still passes instanceof checks there).
+    // When a wrapped native throws (toString on a non-function, fillRect on a plain object), the stack
+    // would show our apply trap ("at Object.apply (<anonymous>:…)") under the native frame: a tell.
+    const applyNative = (target, thisArg, args) => {
+      try {
+        return Reflect.apply(target, thisArg, args);
+      } catch (error) {
+        try { error.stack = String(error.stack).split('\\n').filter((line) => !/^\\s+at (Object\\.apply|Proxy\\.\\w+|applyNative) \\(<anonymous>/.test(line)).join('\\n'); } catch (_) {}
+        throw error;
+      }
+    };
+    // Wraps a native in a Proxy, so name, length and prototype stay the native's and a wrong \`this\`
+    // still throws the native's "Illegal invocation" (the handler must call the original).
+    const native = (original, handler) => {
+      const proxy = new Proxy(original, { apply: handler });
+      nativeLabels.set(proxy, 'function ' + original.name + '() { [native code] }');
+      return proxy;
+    };
     const maskedRealms = new WeakSet();
     const maskRealm = (win) => {
       if (!win || maskedRealms.has(win)) return;
@@ -107,29 +121,13 @@ webFrame.executeJavaScript(`
       const proxy = new win.Proxy(original, {
         apply(target, thisArg, args) {
           if (thisArg && nativeLabels.has(thisArg)) return nativeLabels.get(thisArg);
-          return Reflect.apply(target, thisArg, args);
+          return applyNative(target, thisArg, args);
         },
       });
       nativeLabels.set(proxy, 'function toString() { [native code] }');
       win.Function.prototype.toString = proxy;
     };
     try { maskRealm(window); } catch (_) {}
-
-    // ----- navigator.language / languages -----------------------------------------------------
-    // Every request's Accept-Language is forced to "en-US,en;q=0.9" (see main.js), but Chromium's
-    // --lang=en-US can leave navigator.languages as just ["en-US"]. A header that lists en-US,en
-    // while JS reports only en-US is a header-vs-JS mismatch anti-bot stacks flag, so pin both to
-    // agree. A fresh array each read matches stock Chrome (navigator.languages !== itself).
-    try {
-      Object.defineProperty(Navigator.prototype, 'language', {
-        get: asNative(function () { return 'en-US'; }, 'function get language() { [native code] }'),
-        configurable: true, enumerable: true,
-      });
-      Object.defineProperty(Navigator.prototype, 'languages', {
-        get: asNative(function () { return ['en-US', 'en']; }, 'function get languages() { [native code] }'),
-        configurable: true, enumerable: true,
-      });
-    } catch (_) {}
 
     // ----- window.chrome.* ---------------------------------------------------------------------
     // Stock Chrome on a regular page exposes chrome.app, chrome.csi, chrome.loadTimes and chrome.runtime
@@ -186,15 +184,14 @@ webFrame.executeJavaScript(`
     try {
       const descriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
       if (descriptor && descriptor.get) {
-        const originalGetter = descriptor.get;
-        const patchedGetter = asNative(function () {
-          const win = originalGetter.call(this);
+        const patchedGetter = native(descriptor.get, (target, thisArg, args) => {
+          const win = applyNative(target, thisArg, args);
           try {
             if (win && !win.chrome) win.chrome = window.chrome;
             maskRealm(win);
           } catch (_) {}
           return win;
-        }, 'function get contentWindow() { [native code] }');
+        });
         Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
           get: patchedGetter,
           configurable: true,
@@ -204,39 +201,20 @@ webFrame.executeJavaScript(`
       // contentDocument similarly: fp-collect sometimes reaches through contentDocument.defaultView.
       const docDescriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument');
       if (docDescriptor && docDescriptor.get) {
-        const originalDocGetter = docDescriptor.get;
-        const patchedDocGetter = asNative(function () {
-          const doc = originalDocGetter.call(this);
+        const patchedDocGetter = native(docDescriptor.get, (target, thisArg, args) => {
+          const doc = applyNative(target, thisArg, args);
           try {
             const win = doc && doc.defaultView;
             if (win && !win.chrome) win.chrome = window.chrome;
             maskRealm(win);
           } catch (_) {}
           return doc;
-        }, 'function get contentDocument() { [native code] }');
+        });
         Object.defineProperty(HTMLIFrameElement.prototype, 'contentDocument', {
           get: patchedDocGetter,
           configurable: true,
           enumerable: true,
         });
-      }
-    } catch (_) {}
-
-    // ----- Permissions / Notifications alignment ----------------------------------------------
-    try {
-      const permissions = window.navigator.permissions;
-      if (permissions && typeof permissions.query === 'function') {
-        const originalQuery = permissions.query.bind(permissions);
-        const wrapped = asNative(function query(parameters) {
-          if (parameters && parameters.name === 'notifications') {
-            const state = typeof Notification !== 'undefined' && Notification.permission === 'denied'
-              ? 'denied'
-              : 'prompt';
-            return Promise.resolve({ state, status: state, onchange: null });
-          }
-          return originalQuery(parameters);
-        }, 'function query() { [native code] }');
-        permissions.query = wrapped;
       }
     } catch (_) {}
 
@@ -248,37 +226,6 @@ webFrame.executeJavaScript(`
       rngState = (Math.imul(rngState, 16807) + 1) >>> 0;
       return rngState;
     };
-
-    // ----- WebGL vendor / renderer -----------------------------------------------------------
-    // UNMASKED_VENDOR_WEBGL / UNMASKED_RENDERER_WEBGL expose the real GPU (e.g. "Apple M5 Pro") via
-    // the WEBGL_debug_renderer_info extension. Replace them with a plausible, platform-matching
-    // combo picked by seed so each profile looks like a different common Mac but each profile's
-    // tabs look consistent.
-    const GPU_COMBOS = [
-      { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)' },
-      { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)' },
-      { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)' },
-      { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)' },
-      { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)' },
-      { vendor: 'Google Inc. (Intel Inc.)', renderer: 'ANGLE (Intel Inc., Intel(R) Iris(TM) Plus Graphics 650, OpenGL 4.1)' },
-    ];
-    const combo = GPU_COMBOS[SEED % GPU_COMBOS.length];
-    // The combos are Macs: on Windows/Linux the real card is reported (a Windows UA with an Apple GPU
-    // is an instant flag).
-    try {
-      const patchGL = (proto) => {
-        if (!proto || !proto.getParameter || !navigator.platform.startsWith('Mac')) return;
-        const originalGetParameter = proto.getParameter;
-        proto.getParameter = asNative(function getParameter(parameter) {
-          // UNMASKED_VENDOR_WEBGL = 37445, UNMASKED_RENDERER_WEBGL = 37446
-          if (parameter === 37445) return combo.vendor;
-          if (parameter === 37446) return combo.renderer;
-          return originalGetParameter.call(this, parameter);
-        }, 'function getParameter() { [native code] }');
-      };
-      if (typeof WebGLRenderingContext !== 'undefined') patchGL(WebGLRenderingContext.prototype);
-      if (typeof WebGL2RenderingContext !== 'undefined') patchGL(WebGL2RenderingContext.prototype);
-    } catch (_) {}
 
     // ----- Canvas fingerprint noise ----------------------------------------------------------
     // Fingerprinters draw text/shapes and hash either toDataURL() or getImageData(). Two layers of
@@ -309,18 +256,17 @@ webFrame.executeJavaScript(`
           ctx.globalAlpha = savedAlpha;
         } catch (_) {}
       };
-      const wrap = (proto, name, label) => {
+      const wrap = (proto, name) => {
         if (!proto || typeof proto[name] !== 'function') return;
-        const original = proto[name];
-        proto[name] = asNative(function () {
-          const result = original.apply(this, arguments);
-          stampSeed(this);
+        proto[name] = native(proto[name], (target, thisArg, args) => {
+          const result = applyNative(target, thisArg, args);
+          stampSeed(thisArg);
           return result;
-        }, label);
+        });
       };
-      wrap(CanvasRenderingContext2D.prototype, 'fillText',   'function fillText() { [native code] }');
-      wrap(CanvasRenderingContext2D.prototype, 'strokeText', 'function strokeText() { [native code] }');
-      wrap(CanvasRenderingContext2D.prototype, 'fillRect',   'function fillRect() { [native code] }');
+      wrap(CanvasRenderingContext2D.prototype, 'fillText');
+      wrap(CanvasRenderingContext2D.prototype, 'strokeText');
+      wrap(CanvasRenderingContext2D.prototype, 'fillRect');
     } catch (_) {}
 
     // Backstop LSB-flip path for toDataURL / toBlob.
@@ -349,26 +295,23 @@ webFrame.executeJavaScript(`
       return temp;
     };
     try {
-      const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
-      HTMLCanvasElement.prototype.toDataURL = asNative(function toDataURL() {
-        try { return originalToDataURL.apply(noiseCanvasPixels(this), arguments); }
-        catch (_) { return originalToDataURL.apply(this, arguments); }
-      }, 'function toDataURL() { [native code] }');
-
-      const originalToBlob = HTMLCanvasElement.prototype.toBlob;
-      HTMLCanvasElement.prototype.toBlob = asNative(function toBlob() {
-        try { return originalToBlob.apply(noiseCanvasPixels(this), arguments); }
-        catch (_) { return originalToBlob.apply(this, arguments); }
-      }, 'function toBlob() { [native code] }');
+      // A wrong \`this\` must still throw the native's error, so only a real canvas is swapped for its noised copy.
+      const noised = (target, thisArg, args) => {
+        let source = thisArg;
+        if (thisArg instanceof HTMLCanvasElement) { try { source = noiseCanvasPixels(thisArg); } catch (_) {} }
+        return applyNative(target, source, args);
+      };
+      HTMLCanvasElement.prototype.toDataURL = native(HTMLCanvasElement.prototype.toDataURL, noised);
+      HTMLCanvasElement.prototype.toBlob = native(HTMLCanvasElement.prototype.toBlob, noised);
 
       // getImageData is a less common fingerprint vector but Fp-collect reads it. Only noise when a
       // caller asks for the whole canvas (fingerprint signature) — leaves per-pixel readback paths
       // used by real apps (image editors, cropping) untouched.
-      const originalGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-      CanvasRenderingContext2D.prototype.getImageData = asNative(function getImageData(sx, sy, sw, sh) {
-        const result = originalGetImageData.call(this, sx, sy, sw, sh);
+      CanvasRenderingContext2D.prototype.getImageData = native(CanvasRenderingContext2D.prototype.getImageData, (target, ctx, args) => {
+        const result = applyNative(target, ctx, args);
+        const [sx, sy, sw, sh] = args;
         try {
-          if (this.canvas && sx === 0 && sy === 0 && sw === this.canvas.width && sh === this.canvas.height) {
+          if (ctx.canvas && sx === 0 && sy === 0 && sw === ctx.canvas.width && sh === ctx.canvas.height) {
             rngState = SEED >>> 0 || 1;
             const pixelCount = (result.data.length / 4) | 0;
             const flips = Math.min(pixelCount, 32);
@@ -381,73 +324,7 @@ webFrame.executeJavaScript(`
           }
         } catch (_) {}
         return result;
-      }, 'function getImageData() { [native code] }');
-    } catch (_) {}
-
-    // ----- Font fingerprint noise ------------------------------------------------------------
-    // browserleaks/fonts hashes measureText().width and the clientRect widths of inline-block spans
-    // across hundreds of font families to enumerate every font on the machine (420 fonts, 281 unique
-    // metrics on this Mac). Deterministic seeded subpixel noise on these three APIs changes the hash
-    // between profiles while staying below the pixel-rounding threshold the browser uses to lay out
-    // the actual page, so no visible layout is affected.
-    try {
-      // Noise is a tiny deterministic fraction derived from the seed and a stable text key, so the
-      // same string in the same canvas font yields the same noise every call (stable within a
-      // profile, different between profiles).
-      const fractionFor = (key) => {
-        let h = SEED >>> 0 || 1;
-        for (let i = 0; i < key.length; i++) {
-          h ^= key.charCodeAt(i);
-          h = Math.imul(h, 0x01000193) >>> 0;
-        }
-        // Map to [-0.3, 0.3) px — well under one layout pixel so CSS rendering is untouched.
-        return ((h % 10000) / 10000 - 0.5) * 0.6;
-      };
-
-      // measureText is left alone: TextMetrics can't be constructed, and a Proxy over it throws on
-      // the native getters (an "Illegal invocation" every tamper check looks for).
-      // A real DOMRect, not a Proxy: proxies fail structuredClone/postMessage and the native getters.
-      const noiseRect = (rect, key) => rect && new DOMRect(rect.x, rect.y, rect.width + fractionFor(key), rect.height);
-
-      const originalElementRect = Element.prototype.getBoundingClientRect;
-      Element.prototype.getBoundingClientRect = asNative(function getBoundingClientRect() {
-        const rect = originalElementRect.call(this);
-        const key = (this.tagName || '') + '|' + ((this.textContent || '').slice(0, 32));
-        return noiseRect(rect, key);
-      }, 'function getBoundingClientRect() { [native code] }');
-
-      if (typeof Range !== 'undefined' && Range.prototype.getBoundingClientRect) {
-        const originalRangeRect = Range.prototype.getBoundingClientRect;
-        Range.prototype.getBoundingClientRect = asNative(function getBoundingClientRect() {
-          const rect = originalRangeRect.call(this);
-          const key = 'range|' + ((this.toString() || '').slice(0, 32));
-          return noiseRect(rect, key);
-        }, 'function getBoundingClientRect() { [native code] }');
-      }
-    } catch (_) {}
-
-    // ----- navigator.userAgentData brands ----------------------------------------------------
-    // navigator.userAgentData is a fresh object on every read, so only the prototype can be patched.
-    // Brands come from main.js (the same list it puts in Sec-CH-UA); everything else in
-    // getHighEntropyValues stays real so it agrees with what Chromium would put in the headers.
-    try {
-      if (typeof NavigatorUAData !== 'undefined' && BRANDS.length) {
-        const fullVersion = (navigator.userAgent.match(/Chrome\\/([\\d.]+)/) || [])[1] || '';
-        const fullBrands = BRANDS.map(({ brand, version }) => ({ brand, version: brand === 'Chromium' || brand === 'Google Chrome' ? fullVersion : version + '.0.0.0' }));
-        const proto = NavigatorUAData.prototype;
-        Object.defineProperty(proto, 'brands', {
-          get: asNative(function () { return BRANDS.map((b) => ({ ...b })); }, 'function get brands() { [native code] }'),
-          configurable: true, enumerable: true,
-        });
-        const originalHEV = proto.getHighEntropyValues;
-        proto.getHighEntropyValues = asNative(function getHighEntropyValues(hints) {
-          return originalHEV.call(this, hints).then((result) => {
-            result.brands = BRANDS.map((b) => ({ ...b }));
-            if ('fullVersionList' in result) result.fullVersionList = fullBrands.map((b) => ({ ...b }));
-            return result;
-          });
-        }, 'function getHighEntropyValues() { [native code] }');
-      }
+      });
     } catch (_) {}
 
     // ----- Window dimensions ------------------------------------------------------------------
@@ -456,14 +333,16 @@ webFrame.executeJavaScript(`
     // bars); the 320-pixel gap is a tell. Reclamp outer dimensions to Chrome-like values: horizontal
     // identical to inner, vertical ~86px taller (tab bar + toolbar).
     try {
-      Object.defineProperty(window, 'outerWidth', {
-        get: asNative(function () { return window.innerWidth; }, 'function get outerWidth() { [native code] }'),
-        configurable: true, enumerable: true,
-      });
-      Object.defineProperty(window, 'outerHeight', {
-        get: asNative(function () { return window.innerHeight + 86; }, 'function get outerHeight() { [native code] }'),
-        configurable: true, enumerable: true,
-      });
+      const outerGetter = (name, value) => {
+        const descriptor = Object.getOwnPropertyDescriptor(window, name);
+        if (!descriptor || !descriptor.get) return;
+        Object.defineProperty(window, name, {
+          get: native(descriptor.get, (target, thisArg, args) => { applyNative(target, thisArg, args); return value(); }),
+          set: descriptor.set, configurable: true, enumerable: true,
+        });
+      };
+      outerGetter('outerWidth', () => window.innerWidth);
+      outerGetter('outerHeight', () => window.innerHeight + 86);
     } catch (_) {}
 
     // ----- AudioContext fingerprint noise ----------------------------------------------------
@@ -473,31 +352,31 @@ webFrame.executeJavaScript(`
     // distinct per account.
     try {
       const audioNoise = (SEED % 1000) / 1e7; // ~1e-7 range, inaudible but changes the hash
+      const noisedBuffers = new WeakSet(); // an own property on the buffer would be visible to the page
       const wrapGetFloat = (proto, name) => {
         if (!proto || typeof proto[name] !== 'function') return;
-        const original = proto[name];
-        proto[name] = asNative(function (array) {
-          original.call(this, array);
+        proto[name] = native(proto[name], (target, thisArg, args) => {
+          applyNative(target, thisArg, args);
+          const array = args[0];
           if (array && array.length) {
             for (let i = 0; i < array.length; i++) array[i] = array[i] + audioNoise;
           }
-        }, 'function ' + name + '() { [native code] }');
+        });
       };
       if (typeof AnalyserNode !== 'undefined') {
         wrapGetFloat(AnalyserNode.prototype, 'getFloatFrequencyData');
         wrapGetFloat(AnalyserNode.prototype, 'getFloatTimeDomainData');
       }
       if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) {
-        const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-        AudioBuffer.prototype.getChannelData = asNative(function getChannelData(channel) {
-          const data = originalGetChannelData.call(this, channel);
+        AudioBuffer.prototype.getChannelData = native(AudioBuffer.prototype.getChannelData, (target, buffer, args) => {
+          const data = applyNative(target, buffer, args);
           // Mutate once per buffer so audio playback isn't degraded on repeated reads.
-          if (!this.__fleetNoised) {
+          if (!noisedBuffers.has(buffer)) {
+            noisedBuffers.add(buffer);
             for (let i = 0; i < data.length; i += 100) data[i] = data[i] + audioNoise;
-            Object.defineProperty(this, '__fleetNoised', { value: true });
           }
           return data;
-        }, 'function getChannelData() { [native code] }');
+        });
       }
     } catch (_) {}
 

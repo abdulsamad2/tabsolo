@@ -1559,6 +1559,7 @@ function renderUpdates() {
   $('#setting-notify').checked = settings.notifyUpdates;
   $('#setting-autodownload').checked = settings.autoDownload;
   $('#setting-match-tz').checked = settings.matchProxyTimezone !== false;
+  $('#setting-native-apis').checked = settings.nativePageAPIs === true;
   $('#setting-human-input').checked = settings.humanInput !== false;
   $('#setting-seat-prices').checked = settings.seatPrices !== false;
   $('#setting-auto-open-orders').checked = settings.autoOpenOrders === true;
@@ -1671,7 +1672,7 @@ $('#update-dismiss').addEventListener('click', () => {
   bannerDismissedFor = `${status.kind}:${status.version ?? ''}`;
   renderUpdates();
 });
-for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-orders-page', 'ordersPage'], ['#setting-order-alarm', 'orderAlarm'], ['#setting-telemetry', 'telemetryEnabled']]) {
+for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-native-apis', 'nativePageAPIs'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-orders-page', 'ordersPage'], ['#setting-order-alarm', 'orderAlarm'], ['#setting-telemetry', 'telemetryEnabled']]) {
   $(selector).addEventListener('change', async (event) => {
     updateInfo = await window.fleet.saveSettings({ [key]: event.target.checked });
     renderUpdates();

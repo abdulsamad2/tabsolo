@@ -12,6 +12,7 @@
 const { session: electronSession } = require('electron');
 const { randomUUID } = require('node:crypto');
 const { proxyRule, proxyKey } = require('./proxy');
+const { requestVia } = require('./request');
 
 const CHECK_TIMEOUT_MS = 12000;
 const CONCURRENCY = 10;
@@ -35,21 +36,9 @@ async function checkOneProxy(proxy) {
   const ses = electronSession.fromPartition(partition);
   try {
     await ses.setProxy({ proxyRules: proxyRule(proxy), proxyBypassRules: '<local>' });
-    await ses.clearAuthCache();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS);
-    let response;
-    try {
-      response = await ses.fetch('https://api.ipquery.io/?format=json', {
-        signal: controller.signal,
-        credentials: 'omit',
-        redirect: 'follow',
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!response.ok) return { proxy, flagged: true, reason: `HTTP ${response.status}` };
-    const data = await response.json();
+    const response = await requestVia(ses, 'https://api.ipquery.io/?format=json', proxy, CHECK_TIMEOUT_MS);
+    if (response.status < 200 || response.status >= 300) return { proxy, flagged: true, reason: `HTTP ${response.status}` };
+    const data = JSON.parse(response.text);
     const risk = data.risk ?? {};
     const flags = [];
     if (risk.is_proxy) flags.push('proxy');
@@ -69,7 +58,7 @@ async function checkOneProxy(proxy) {
       reason: flags.length > 0 ? flags.join(', ') : null,
     };
   } catch (error) {
-    return { proxy, flagged: true, reason: error.name === 'AbortError' ? 'timeout' : (error.message || 'unreachable') };
+    return { proxy, flagged: true, reason: error.message || 'unreachable' };
   } finally {
     // Short-lived temp session — drop its storage so this check leaves no trace.
     ses.clearStorageData().catch(() => {});

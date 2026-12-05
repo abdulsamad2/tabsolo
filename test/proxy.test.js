@@ -128,3 +128,13 @@ test('pool.pick gives each account a proxy no other account is pinned to', () =>
   assert.equal(gateway.gatewayKey, 'gate.example:7000|u-{session}');
   assert.notEqual(gateway.pick().username, gateway.pick().username, 'each account gets its own sticky session');
 });
+
+test('countAuthChallenge counts repeated challenges for one request, not every request in flight', () => {
+  const { countAuthChallenge } = require('../src/proxy');
+  const tab = { authAttempts: 0 };
+  assert.equal(countAuthChallenge(tab, 'https://a/1'), 1);
+  assert.equal(countAuthChallenge(tab, 'https://a/2'), 1);
+  assert.equal(countAuthChallenge(tab, 'https://a/3'), 1);
+  assert.equal(countAuthChallenge(tab, 'https://a/3'), 2);
+  assert.equal(countAuthChallenge(tab, 'https://a/3'), 3);
+});

@@ -78,6 +78,9 @@ app.whenReady().then(async () => {
       const t = await ui(`[...document.querySelectorAll('.tab .title')].map((el) => el.textContent)`);
       return t.every((title) => title === 'loaded') && t;
     }, 'all tabs show their page');
+    await ui(`window.fleet.saveSettings({ matchProxyTimezone: false })`);
+    await ui(`window.fleet.command('newTab', undefined, { smart: false })`);
+    await waitFor(() => requests.length === TABS + 1 && requests.at(-1).end, 'new tab loads with clock matching disabled');
     console.log(JSON.stringify({ ok: true, tabs: titles.length, maxConcurrent: maxActive }));
     app.exit(0);
   } catch (error) {

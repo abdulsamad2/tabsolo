@@ -29,10 +29,12 @@ const {
 // src/** + package.json), so build-icon.js writes this copy into src/ alongside it.
 const APP_ICON = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
 const { randomUUID, randomBytes, createCipheriv, createDecipheriv } = require('node:crypto');
-const { normalizeConfig, validateConfig, createPool, fetchRemoteProxyList, proxyRule, proxyLabel, proxyKey, parseProxy, parseProxyList, serializeProxyLine, toURL } = require('./proxy');
+const { normalizeConfig, validateConfig, createPool, fetchRemoteProxyList, proxyRule, proxyLabel, proxyKey, parseProxy, parseProxyList, serializeProxyLine, countAuthChallenge, toURL } = require('./proxy');
 const { checkProxies: checkProxyReputations } = require('./reputation');
 const { createOrderStatusStore } = require('./orderStatus');
 const { checkAll: checkAllAccounts } = require('./accountHealth');
+const { requestVia } = require('./request');
+const { pathToFileURL } = require('node:url');
 const { ACTIONS, DEFAULT_BY_ID, resolveAccelerators } = require('./shortcuts');
 const { buildSeatMatchScript } = require('./seat-match-script');
 const { newPrices, addFacets, addStandard, STANDARD_PRICE_READER, buildSeatPriceScript } = require('./seat-prices');
@@ -66,22 +68,24 @@ const UA_OS_TOKEN = process.platform === 'darwin'
     ? 'Windows NT 10.0; Win64; x64'
     : 'X11; Linux x86_64';
 const CLEAN_USER_AGENT = `Mozilla/5.0 (${UA_OS_TOKEN}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_FULL_VERSION} Safari/537.36`;
-// Chromium's GREASE brand for this major version (embedder_support/user_agent_utils.cc), so the list
-// matches what this build's navigator.userAgentData already reports, plus the Google Chrome brand.
+// Chromium's GREASE brand for this major version (embedder_support/user_agent_utils.cc), plus Google
+// Chrome. The debugger's user-agent override (pushPageUA) makes every page, its workers and its iframes
+// report this same list, so these headers, navigator.userAgentData and the workers all agree.
 const GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
 const GREASE_BRAND = `Not${GREASE_CHARS[CHROME_MAJOR_VERSION % 11]}A${GREASE_CHARS[(Number(CHROME_MAJOR_VERSION) + 1) % 11]}Brand`;
 const GREASE_VERSION = ['8', '99', '24'][CHROME_MAJOR_VERSION % 3];
 const CH_BRANDS = [[GREASE_BRAND, GREASE_VERSION], ['Chromium', CHROME_MAJOR_VERSION], ['Google Chrome', CHROME_MAJOR_VERSION]];
+const CH_FULL_BRANDS = [[GREASE_BRAND, `${GREASE_VERSION}.0.0.0`], ['Chromium', CHROME_FULL_VERSION], ['Google Chrome', CHROME_FULL_VERSION]];
 const chHeader = (list) => list.map(([brand, version]) => `"${brand}";v="${version}"`).join(', ');
 const CH_UA_BRANDS = chHeader(CH_BRANDS);
-const CH_UA_FULL = chHeader([[GREASE_BRAND, `${GREASE_VERSION}.0.0.0`], ['Chromium', CHROME_FULL_VERSION], ['Google Chrome', CHROME_FULL_VERSION]]);
+const CH_UA_FULL = chHeader(CH_FULL_BRANDS);
 const CH_UA_PLATFORM = process.platform === 'darwin' ? '"macOS"' : process.platform === 'win32' ? '"Windows"' : '"Linux"';
 app.userAgentFallback = CLEAN_USER_AGENT;
-// Force Chromium's UI language so navigator.language / navigator.languages don't leak the macOS system
-// locale (which shows up as odd combinations like en-KR when the OS region is set to Korea while the
-// language is English). Must run before app ready.
-const CLEAN_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
-app.commandLine.appendSwitch('lang', 'en-US');
+// navigator.languages is the OS language list in every page and Web Worker, and nothing in Electron
+// changes that (--lang, --accept-lang and setUserAgent's languages only reach the header or the UI).
+// So the Accept-Language header follows the same OS list (see stealthifySession): a header that says
+// en-US while the page and its workers say otherwise is the kind of mismatch anti-bot stacks flag.
+// Users anywhere in the world then look like a local Chrome; the OS language settings are what sites see.
 // Block Chromium's silent NTLM/Negotiate response on Windows — an unrestricted allowlist by default
 // means an AD-joined machine would send DOMAIN\user credentials to any intranet host that asks.
 // Must be set before app.ready.
@@ -92,7 +96,7 @@ for (const [key, value] of windowsAuthSwitches(process.platform)) {
 const STEALTH_PRELOAD = path.join(__dirname, 'stealth-preload.js');
 
 // Stable per-session fingerprint seed. Same partition → same seed (so every tab under one profile
-// hashes to the same canvas / shows the same WebGL card), different partition → different seed.
+// hashes to the same canvas), different partition → different seed.
 // FNV-1a 32-bit over the partition string, formatted as hex.
 function partitionSeed(partition) {
   let hash = 0x811c9dc5;
@@ -104,9 +108,9 @@ function partitionSeed(partition) {
 }
 
 // Rewrites the TabSolo/Electron tokens out of request headers for a session. Electron sends no
-// Sec-CH-UA client hints at all (none on any request, with or without a UA override), and a Chrome UA
-// without them is a one-line bot check, so the three low-entropy hints Chrome sends on every https
-// request are added here, first in the header list like Chrome orders them. Idempotent: each session is patched once; later calls for the same session are no-ops.
+// Sec-CH-UA client hints on navigations (only on fetches), and a Chrome UA without them is a one-line
+// bot check, so the three low-entropy hints Chrome sends on every https request are added here, first
+// in the header list like Chrome orders them. Idempotent: each session is patched once; later calls for the same session are no-ops.
 // Also installs a default-deny permission handler so sites can't silently get mic/camera/geolocation
 // — Electron's default-allow leaks mic/camera device labels (incl. "iPhone Microphone"), identifies
 // the user's hardware, and shows up as "Audio/Video Permissions: Granted Permanently" on fingerprint
@@ -115,7 +119,8 @@ const stealthedSessions = new WeakSet();
 function stealthifySession(ses) {
   if (!ses || stealthedSessions.has(ses)) return;
   stealthedSessions.add(ses);
-  try { ses.setUserAgent(CLEAN_USER_AGENT); } catch {}
+  // The header lists what navigator.languages reports: Chromium's locale first, then the OS languages.
+  try { ses.setUserAgent(CLEAN_USER_AGENT, [...new Set([app.getLocale(), ...app.getPreferredSystemLanguages()])].join(',')); } catch {}
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
     const headers = details.url.startsWith('https://')
       ? { 'sec-ch-ua': CH_UA_BRANDS, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': CH_UA_PLATFORM }
@@ -123,7 +128,6 @@ function stealthifySession(ses) {
     for (const [key, value] of Object.entries(details.requestHeaders)) {
       const lower = key.toLowerCase();
       if (lower === 'user-agent') headers[key] = CLEAN_USER_AGENT;
-      else if (lower === 'accept-language') headers[key] = CLEAN_ACCEPT_LANGUAGE;
       else if (lower === 'sec-ch-ua-full-version-list') headers[key] = CH_UA_FULL;
       else if (!lower.startsWith('sec-ch-ua')) headers[key] = value;
     }
@@ -1096,7 +1100,7 @@ function releasePartition(partition) {
 
 // ---------- Tabs ----------
 
-function createTab({ url = config.startURL, opener = null, after = null, select = true, profileId = null, fixedPartition = null } = {}) {
+function createTab({ url = config.startURL, opener = null, after = null, select = true, profileId = null, fixedPartition = null, popup = null } = {}) {
   const tab = {
     id: randomUUID(),
     slot: 0,
@@ -1115,6 +1119,7 @@ function createTab({ url = config.startURL, opener = null, after = null, select 
     timezone: null,
     pageZone: null,
     profileId: inActiveGroup(findProfile(profileId)) ? profileId : null,
+    popup, // a window.open: Chromium's web preferences for it, and Chromium loads the page itself
   };
   let ready = Promise.resolve();
   const profile = opener || fixedPartition ? null : findProfile(tab.profileId);
@@ -1146,7 +1151,12 @@ function createTab({ url = config.startURL, opener = null, after = null, select 
   if (anchor === -1) tabs.push(tab);
   else tabs.splice(anchor + 1, 0, tab);
 
-  loadWhenReady(tab, ready, url);
+  if (popup) {
+    pushPageUA(tab.view.webContents);
+    preparePageClock(tab).catch(() => {});
+  } else {
+    loadWhenReady(tab, ready, url);
+  }
   if (select) selectTab(tab.id);
   else sendState();
   return tab;
@@ -1474,6 +1484,7 @@ function maybeInjectSeatMatcher(tab, url) {
 function createView(tab) {
   const view = new WebContentsView({
     webPreferences: {
+      ...(tab.popup ?? {}),
       partition: tab.partition,
       sandbox: true,
       contextIsolation: true,
@@ -1483,10 +1494,9 @@ function createView(tab) {
       // read window.chrome on a child frame; without this the top document is patched but iframes
       // still expose "no chrome" and give the browser away.
       nodeIntegrationInSubFrames: true,
-      // Hands the preload a stable per-session fingerprint seed so canvas noise and the picked WebGL
-      // vendor/renderer stay the same for every tab in this profile across reloads.
-      // --fleet-brands is the Sec-CH-UA list above, so navigator.userAgentData says the same thing.
-      additionalArguments: [`--fleet-seed=${partitionSeed(tab.partition)}`, `--fleet-brands=${Buffer.from(JSON.stringify(CH_BRANDS)).toString('base64')}`],
+      // Hands the preload a stable per-session fingerprint seed so canvas noise stays the same for
+      // every tab in this profile across reloads.
+      additionalArguments: [`--fleet-seed=${partitionSeed(tab.partition)}`],
     },
   });
   const contents = view.webContents;
@@ -1571,6 +1581,9 @@ function createView(tab) {
     tab.seatPrices = { ...newPrices(), requests: new Set() };
     if (!settings.seatPrices || !TICKETMASTER.test(details.url) || !attachPageDebugger(contents)) return;
     contents.debugger.sendCommand('Network.enable').catch(() => {});
+  });
+  contents.debugger.on('message', (_event, method, params) => {
+    if (method === 'Target.attachedToTarget' && current()) prepareChildTarget(tab, contents, params);
   });
   contents.debugger.on('message', async (_event, method, params) => {
     const prices = tab.seatPrices;
@@ -1685,8 +1698,10 @@ function createView(tab) {
   contents.setWindowOpenHandler(({ url }) => {
     // Pages may only open web pages: a popup loads through the main process, which would otherwise let
     // a site open file: or other local URLs it can't navigate to itself.
-    if (/^(https?:|about:blank$)/i.test(url)) createTab({ url, opener: tab, after: tab });
-    return { action: 'deny' };
+    if (!/^(https?:|about:blank$)/i.test(url)) return { action: 'deny' };
+    // The popup is a tab in the opener's session, but Chromium opens and navigates it itself, so
+    // window.opener and postMessage keep working (sign-in and payment pop-ups talk back to their page).
+    return { action: 'allow', createWindow: (options) => createTab({ url, opener: tab, after: tab, popup: options.webPreferences ?? {} }).view.webContents };
   });
   contents.on('before-input-event', (event, input) => {
     // Electron menus don't see Ctrl+Tab while a page has focus on Windows.
@@ -1708,7 +1723,10 @@ function createView(tab) {
 
 const TZ_LOOKUPS = process.env.TABSOLO_TZ_LOOKUP_URL
   ? [process.env.TABSOLO_TZ_LOOKUP_URL]
-  : ['https://ipinfo.io/json', 'http://ip-api.com/json/?fields=status,timezone'];
+  // Exit IPs are shared by many users and each free service limits by IP, so several are tried.
+  : ['https://ipinfo.io/json', 'https://ipapi.co/json/', 'https://ipwho.is/', 'http://ip-api.com/json/?fields=status,timezone'];
+/** The zone in a lookup answer: ipwho.is nests it as timezone.id, the others give a string. */
+const zoneOf = (data) => validZone(typeof data?.timezone === 'string' ? data.timezone : data?.timezone?.id);
 // Where a proxy's region is all that's known (the lookup failed).
 const REGION_ZONES = {
   us: 'America/New_York', ca: 'America/Toronto', gb: 'Europe/London', uk: 'Europe/London', ie: 'Europe/Dublin',
@@ -1726,29 +1744,12 @@ function validZone(zone) {
 }
 
 /** GETs JSON through a session (and so its proxy), answering the proxy's login; null on any failure. */
-function fetchJSONVia(ses, url, proxy) {
-  return new Promise((resolve) => {
-    let request;
-    const done = (value) => { clearTimeout(timer); resolve(value); };
-    const timer = setTimeout(() => { request?.abort(); resolve(null); }, 6000);
-    try {
-      request = net.request({ url, session: ses, useSessionCookies: false, redirect: 'follow' });
-    } catch {
-      return done(null);
-    }
-    request.on('login', (authInfo, callback) => {
-      if (authInfo.isProxy && proxy?.username) callback(proxy.username, proxy.password ?? '');
-      else callback();
-    });
-    request.on('response', (response) => {
-      let body = '';
-      response.on('data', (chunk) => { body += chunk; });
-      response.on('end', () => { try { done(JSON.parse(body)); } catch { done(null); } });
-      response.on('error', () => done(null));
-    });
-    request.on('error', () => done(null));
-    request.end();
-  });
+async function fetchJSONVia(ses, url, proxy) {
+  try {
+    return JSON.parse((await requestVia(ses, url, proxy)).text);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1764,7 +1765,7 @@ function proxyZone(proxy) {
       try {
         await applyProxy(ses, proxy);
         for (const url of TZ_LOOKUPS) {
-          const zone = validZone((await fetchJSONVia(ses, url, proxy))?.timezone);
+          const zone = zoneOf(await fetchJSONVia(ses, url, proxy));
           if (zone) return zone;
         }
       } catch {}
@@ -1822,6 +1823,65 @@ function attachPageDebugger(contents) {
   }
 }
 
+// ---------- Client hints ----------
+//
+// Electron's pages call themselves Chromium. The debugger's user-agent override tells each page it is
+// Google Chrome, with Chromium's own platform version, architecture and bitness (read once from a hidden
+// page, so they are exactly what this build would say). The override reaches the page's workers by
+// itself; cross-origin iframes are separate debugger targets, so each is attached as it appears and given
+// the same user agent and the tab's clock.
+const UA_HINTS = ['architecture', 'bitness', 'model', 'platform', 'platformVersion', 'wow64', 'formFactors'];
+const asBrands = (list) => list.map(([brand, version]) => ({ brand, version }));
+let uaMetadata = null;
+let uaMetadataReady = Promise.resolve();
+
+function loadUAMetadata() {
+  uaMetadataReady = (async () => {
+    // A file: text document, because about:blank and data: pages are not secure contexts and
+    // navigator.userAgentData needs one.
+    const view = new WebContentsView({ webPreferences: { partition: 'ua-probe', sandbox: true, contextIsolation: true } });
+    let native;
+    try {
+      await view.webContents.loadURL(pathToFileURL(path.join(__dirname, 'clock.js')).href);
+      native = await view.webContents.executeJavaScript(`navigator.userAgentData.getHighEntropyValues(${JSON.stringify(UA_HINTS)})`, true);
+    } catch {
+      native = {
+        platform: process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux',
+        platformVersion: process.getSystemVersion(), architecture: process.arch === 'arm64' ? 'arm' : 'x86',
+        bitness: '64', model: '', mobile: false, wow64: false,
+      };
+    } finally {
+      try { view.webContents.close(); } catch {}
+    }
+    uaMetadata = { ...native, brands: asBrands(CH_BRANDS), fullVersionList: asBrands(CH_FULL_BRANDS) };
+  })();
+  return uaMetadataReady;
+}
+
+const AUTO_ATTACH = {
+  autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+  filter: [{ type: 'iframe' }, { exclude: true }],
+};
+const uaOverride = () => ({ userAgent: CLEAN_USER_AGENT, userAgentMetadata: uaMetadata });
+
+/** Makes a page (and, through auto-attach, its iframes) identify as Google Chrome. Sent before the first navigation; nothing until the metadata is known. */
+function pushPageUA(contents) {
+  if (!uaMetadata || !contents || contents.isDestroyed() || !attachPageDebugger(contents)) return;
+  contents.debugger.sendCommand('Emulation.setUserAgentOverride', uaOverride()).catch(() => {});
+  contents.debugger.sendCommand('Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
+}
+
+/** A cross-origin iframe, paused as a new debugger target, gets the tab's user agent and clock, then runs. */
+// shortcut: a frame keeps the clock it was given even if the tab's zone changes later, until it navigates; track child sessions if that shows.
+function prepareChildTarget(tab, contents, params) {
+  const send = (method, args) => contents.debugger.sendCommand(method, args, params.sessionId).catch(() => {});
+  send('Target.setAutoAttach', AUTO_ATTACH);
+  if (uaMetadata) send('Emulation.setUserAgentOverride', uaOverride());
+  if (tab.pageZone) send('Emulation.setTimezoneOverride', { timezoneId: tab.pageZone });
+  // Commands are ordered; waiting for override replies can strand a target that is still paused.
+  send('Runtime.runIfWaitingForDebugger', {});
+}
+
 /** Applies `zone` ('' = this computer's clock) to one page. Resolves false if Chromium rejects it. */
 function pushPageZone(contents, zone) {
   if (!attachPageDebugger(contents)) return Promise.resolve(false);
@@ -1864,7 +1924,7 @@ async function preparePageClock(tab) {
   if (!zone) {
     // Nothing to follow: leave the computer's clock, and don't attach a debugger just to say so.
     tab.pageZone = null;
-    if (contents.debugger.isAttached()) await pushPageZone(contents, '');
+    if (contents.debugger.isAttached()) await setPageZone(contents, '');
     sendState();
     return;
   }
@@ -1925,9 +1985,11 @@ function loadWhenReady(tab, ready, url) {
   tab.gate = gate;
   return Promise.resolve(ready).then(async () => {
     if (tab.gate !== gate) return;
-    // The page's first script must already see the proxy's timezone, not this computer's. But a
-    // failure here (e.g. the view was swapped mid-lookup) must never strand the gate: the page not
-    // loading at all, with refresh dead too, is far worse than a tab on the computer's clock.
+    // The page's first script must already see Google Chrome and the proxy's timezone, not this
+    // computer's. But a failure here (e.g. the view was swapped mid-lookup) must never strand the gate:
+    // the page not loading at all, with refresh dead too, is far worse than a tab on the computer's clock.
+    try { await uaMetadataReady; pushPageUA(tab.view.webContents); } catch {}
+    if (tab.gate !== gate) return;
     try { await preparePageClock(tab); } catch {}
     if (tab.gate !== gate) return;
     tab.gate = null;
@@ -4046,8 +4108,9 @@ async function runAccountHealthCheck() {
     const partition = entry?.partition ?? profilePartition(profile.id);
     try { return session.fromPartition(partition); } catch { return null; }
   };
+  const proxyFor = (profile) => profileSessions.get(profile.id)?.proxy ?? profile.pinnedProxy?.proxy ?? null;
   const groupProfiles = profiles.filter(inActiveGroup);
-  const results = await checkAllAccounts(groupProfiles, sessionFor);
+  const results = await checkAllAccounts(groupProfiles, sessionFor, { proxyFor });
   accountHealthCache = { at: Date.now(), results };
   win?.webContents.send('account-health-changed', accountHealthCache);
   return accountHealthCache;
@@ -4110,14 +4173,14 @@ ipcMain.on('layout-insets', (_event, next) => {
 
 
 // Proxy credentials can't go in Chromium's proxy rules, so they're answered here.
-app.on('login', (event, webContents, _details, authInfo, callback) => {
+app.on('login', (event, webContents, details, authInfo, callback) => {
   if (!authInfo.isProxy) return;
   const tab = webContents ? tabs.find((t) => t.view.webContents === webContents) : null;
   const proxy = tab ? tab.proxy : sharedProxy;
   if (!proxy?.username) return;
-  if (tab && ++tab.authAttempts > MAX_PROXY_AUTH_ATTEMPTS) {
-    // The proxy keeps rejecting our credentials. Cool it down so the next pick skips it and we
-    // don't loop on the same dead IP across tabs.
+  if (tab && countAuthChallenge(tab, details.url) > MAX_PROXY_AUTH_ATTEMPTS) {
+    // The proxy keeps rejecting the credentials. Cool it down so the next pick skips it and we don't
+    // loop on the same dead IP across tabs.
     if (pool?.markBad && tab.proxy) pool.markBad(tab.proxy, 'auth rejected');
     return;
   }
@@ -4523,6 +4586,7 @@ app.whenReady().then(async () => {
   // the OS icon cache is stale; setting it here makes the running app always show TabSolo.
   if (process.platform === 'darwin' && !APP_ICON.isEmpty()) { try { app.dock.setIcon(APP_ICON); } catch {} }
   loadSettings();
+  loadUAMetadata();
   initLicenseAndTelemetry();
 
   // License gate — if no valid license, show the login window first and loop until the user
@@ -4595,7 +4659,7 @@ app.on('will-quit', () => {
  * opens, including a check that finished before the window had loaded.
  */
 const UPDATE_CHECK_INTERVAL = 2 * 60 * 60 * 1000;
-const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true };
+const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: false, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true };
 let settings = { ...SETTINGS_DEFAULTS };
 let autoUpdater = null;
 let updateStatus = { kind: 'idle' };
@@ -4719,6 +4783,9 @@ function startAutoUpdater() {
     if (autoUpdater && updateStatus.kind === 'downloaded') setImmediate(() => autoUpdater.quitAndInstall());
   });
   ipcMain.handle('settings:save', (_event, input) => saveSettings(input));
+  ipcMain.on('browser:native-page-apis', (event) => {
+    event.returnValue = settings.nativePageAPIs;
+  });
 
   if (!app.isPackaged) {
     updateStatus = { kind: 'unsupported' };

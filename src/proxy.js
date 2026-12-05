@@ -275,6 +275,17 @@ function createPool(config) {
   };
 }
 
+/**
+ * Counts how often the proxy has challenged one request. While the auth cache is empty Chromium asks
+ * once per request in flight (a page switching IP has dozens), so only the same request asking again
+ * means the credentials were rejected. Returns the count for this request.
+ */
+function countAuthChallenge(tab, url) {
+  tab.authAttempts = tab.authChallengeURL === url ? tab.authAttempts + 1 : 1;
+  tab.authChallengeURL = url;
+  return tab.authAttempts;
+}
+
 /** Identity of a proxy endpoint + login (not the password). */
 function proxyKey(proxy) {
   return proxy ? `${proxy.kind}|${proxy.host}|${proxy.port}|${proxy.username ?? ''}` : '';
@@ -325,6 +336,7 @@ module.exports = {
   proxyRule,
   proxyLabel,
   proxyKey,
+  countAuthChallenge,
   serializeProxyLine,
   toURL,
 };
