@@ -8,6 +8,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { pickSections } = require('../src/seat-match-script');
 
 // The exact HTML from the user's recording, wrapped in a section group so the scope lookup works.
 const HTML = `
@@ -63,7 +64,7 @@ function findSeats(root, { section, row, lowSeat, highSeat }) {
   for (const node of walk(root)) {
     if (node.tag !== 'g' || getAttr(node, 'data-section-name') == null) continue;
     const sec = norm(getAttr(node, 'data-section-name'));
-    if (targetSection && sec !== targetSection && !sec.endsWith(targetSection)) continue;
+    if (targetSection && pickSections(section, [getAttr(node, 'data-section-name')]).length !== 1) continue;
     for (const sub of walk(node)) {
       if (getAttr(sub, 'data-component') !== 'svg__row') continue;
       const rowName = norm(getAttr(sub, 'data-row-name'));
@@ -108,4 +109,28 @@ test('matcher finds a single seat when low == high', () => {
   const matches = findSeats(root, { section: '108', row: 'M', lowSeat: 6, highSeat: 6 });
   const ids = matches.map((m) => m.attrs.id);
   assert.deepEqual(ids, ['GEYDCOSNHI3A']);
+});
+
+test('a section matches only itself: 8 is never 108 or 108A', () => {
+  const map = ['8', '108', '108A', '208', 'Lower Level 118', 'FLR1', 'Floor 2', 'GA'];
+  assert.deepEqual(pickSections('8', map), ['8']);
+  assert.deepEqual(pickSections('108', map), ['108']);
+  assert.deepEqual(pickSections('Sec 108', map), ['108']);
+  assert.deepEqual(pickSections('108A', map), ['108A']);
+  assert.deepEqual(pickSections('118', map), ['Lower Level 118']);
+  assert.deepEqual(pickSections('Floor 1', map), ['FLR1']);
+  assert.deepEqual(pickSections('General Admission', map), ['GA']);
+  assert.deepEqual(pickSections('9', map), []);
+});
+
+test('look-alike sections come back together so nothing is guessed', () => {
+  assert.deepEqual(pickSections('108', ['Lower 108', 'Upper 108']), ['Lower 108', 'Upper 108']);
+});
+
+test("a marketplace's short section names find the map's long ones", () => {
+  const map = ['Balcony 3', 'Balcony 13', 'Mezzanine C', 'Orchestra Left', '3'];
+  assert.deepEqual(pickSections('BALC 3', map), ['Balcony 3']);
+  assert.deepEqual(pickSections('MEZZ C', map), ['Mezzanine C']);
+  assert.deepEqual(pickSections('ORCH LEFT', map), ['Orchestra Left']);
+  assert.deepEqual(pickSections('3', map), ['3'], 'a bare 3 is section 3, not Balcony 3');
 });

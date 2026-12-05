@@ -156,9 +156,9 @@ test('the computer id ignores the network adapter when a hardware id exists', ()
   assert.notEqual(fingerprint('linux', 'x64', null, 'aa:aa'), fingerprint('linux', 'x64', null, 'bb:bb'));
 });
 
-// The regex that gates the seat-match overlay injection in src/main.js:1174. Mirror it here so
+// The regex that gates the seat-match overlay injection in src/main.js (TICKETMASTER_EVENT). Mirror it here so
 // a future edit that reopens the TLD branch (back to `[a-z.]+`) is caught before it ships.
-const TICKETMASTER_URL = /^https:\/\/(www\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\/(event|resale|exchange|t)\//i;
+const TICKETMASTER_URL = /^https:\/\/(www\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\/([^/?#]+\/)?(event|resale|exchange|t)\//i;
 
 test('seat-match overlay only injects on real Ticketmaster hosts', () => {
   for (const good of [
@@ -167,6 +167,8 @@ test('seat-match overlay only injects on real Ticketmaster hosts', () => {
     'https://www.ticketmaster.ca/resale/x',
     'https://www.ticketmaster.co.uk/event/x',
     'https://www.ticketmaster.de/event/x',
+    // Real event pages put the event's name first.
+    'https://www.ticketmaster.com/ali-siddiq-the-custom-fit-tour-ft-lauderdale-florida-12-11-2026/event/0D0064D294035922',
   ]) assert.ok(TICKETMASTER_URL.test(good), good);
   for (const bad of [
     'https://ticketmaster.evil.com/event/x',
@@ -174,6 +176,8 @@ test('seat-match overlay only injects on real Ticketmaster hosts', () => {
     'https://ticketmaster.com.evil/event/x',
     'https://notticketmaster.com/event/x',
     'http://www.ticketmaster.com/event/x',
+    'https://ticketmaster.evil.com/x/event/y',
+    'https://www.ticketmaster.com/search?q=event/x',
   ]) assert.ok(!TICKETMASTER_URL.test(bad), bad);
 });
 

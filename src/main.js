@@ -31,7 +31,6 @@ const APP_ICON = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
 const { randomUUID, randomBytes, createCipheriv, createDecipheriv } = require('node:crypto');
 const { normalizeConfig, validateConfig, createPool, fetchRemoteProxyList, proxyRule, proxyLabel, proxyKey, parseProxy, parseProxyList, serializeProxyLine, toURL } = require('./proxy');
 const { checkProxies: checkProxyReputations } = require('./reputation');
-const { createOrderWatcher } = require('./orderWatcher');
 const { createOrderStatusStore } = require('./orderStatus');
 const { checkAll: checkAllAccounts } = require('./accountHealth');
 const { ACTIONS, DEFAULT_BY_ID, resolveAccelerators } = require('./shortcuts');
@@ -377,15 +376,18 @@ async function listSyncOrders(params) {
   const result = await sync.fetchOrders(netFetch, activeSyncCredentials(), params, syncBaseURL());
   if (Array.isArray(result?.orders)) {
     const store = ensureOrderStatusStore();
-    for (const order of result.orders) order.localStatus = store.get(order.id);
+    for (const order of result.orders) Object.assign(order, { localStatus: store.get(order.id), localTimes: store.times(order.id) });
+    const midnight = new Date().setHours(0, 0, 0, 0);
+    result.buyTimes = store.buyTimes(midnight); // today's average, for the Orders page header
     addPortalLinks(result.orders);
   }
   return result;
 }
 
 function markOrderStatus(id, status) {
-  ensureOrderStatusStore().set(id, status);
-  win?.webContents.send('order-status-changed', { id, status });
+  const store = ensureOrderStatusStore();
+  store.set(id, status);
+  win?.webContents.send('order-status-changed', { id, status, times: store.times(id) });
   return { ok: true };
 }
 
@@ -420,7 +422,6 @@ function orderToEvent(order) {
 // path as the Orders panel's manual Search button. The order record is cached on the tab so the
 // Ticketmaster seat-matcher script can read it when that event's actual page later loads.
 
-let orderWatcher = null;
 const tabOrderPayload = new WeakMap(); // tab -> order record (for seat-match injection)
 /** The Automatiq order a tab is working on, for the side panel: the watcher keeps the record itself, Search keeps it under `order`. */
 const orderOnTab = (tab) => {
@@ -428,33 +429,22 @@ const orderOnTab = (tab) => {
   return payload?.order ?? (payload?.order_id ? payload : null);
 };
 
-function startOrderWatcher() {
-  if (orderWatcher?.isRunning()) return;
-  orderWatcher = createOrderWatcher({
-    seenPath: dataPath('seen-orders.json'),
-    listOrders: listSyncOrders,
-    onNewOrder: (order) => {
-      const event = orderToEvent(order);
-      const url = sync.eventSearchURL(event);
-      if (!url) return;
-      const tab = createTab({ url });
-      setNote(tab, sync.eventSearchNote(event));
-      tabOrderPayload.set(tab, order);
-      ensureOrderStatusStore().touch(order.id);
-      notify(`Auto-opened Order #${event.orderId}: ${event.eventName}.`);
-    },
-    onError: (msg) => notify(`Order watcher: ${msg}`),
-  });
-  orderWatcher.start();
-}
-
-function stopOrderWatcher() {
-  if (orderWatcher) { orderWatcher.stop(); orderWatcher = null; }
+/** Auto-open: a tab on the new invoiced order's event page (a Ticketmaster search when the page isn't known). */
+function openOrderTab(order) {
+  const event = orderToEvent(order);
+  const direct = /^https:\/\//i.test(order.event_url ?? '') ? order.event_url : null;
+  const url = direct ?? sync.eventSearchURL(event);
+  if (!url) return;
+  const tab = createTab({ url });
+  setNote(tab, sync.eventSearchNote(event));
+  tabOrderPayload.set(tab, order);
+  ensureOrderStatusStore().touch(order.id);
+  notify(`Auto-opened Order #${event.orderId}: ${event.eventName}.`);
 }
 
 // ---------- Live Orders page ----------
 //
-// With "Keep an Orders page" on, the orders that need someone are asked for every few seconds here,
+// With "Show the Orders tab" on, the orders that need someone are asked for every few seconds here,
 // not in the window, whose timers slow down when it is in the background. Every answer goes straight
 // to the window, and an order not seen before raises the alarm.
 
@@ -477,6 +467,8 @@ async function pollLiveOrders() {
     liveOrdersWait = result.error ? Date.now() + (result.status === 429 ? 60000 : 10000) : 0;
     const fresh = (result.orders ?? []).filter((order) => liveOrdersSeen && !liveOrdersSeen.has(String(order.id)));
     if (result.orders) liveOrdersSeen = new Set([...(liveOrdersSeen ?? []), ...result.orders.map((order) => String(order.id))]);
+    if (settings.autoOpenOrders) for (const order of [...fresh].reverse()) if (order.status === 'invoiced') openOrderTab(order);
+    if (!settings.ordersPage) return; // polling only for auto-open: no page, no alarm
     win?.webContents.send('orders-live', { ...result, fresh: fresh.map((order) => order.id) });
     if (fresh.length) {
       orderAlert(
@@ -499,6 +491,27 @@ function orderAlert(title, body) {
   alert.on('click', () => { win?.show(); win?.webContents.send('open-orders'); });
   alert.show();
 }
+// What the seat finder found on the tab in front, for the order panel ("Sec 208 · Row 10 marked").
+// Read once a second from the finder's own world.
+let seatStatusSent = 'null';
+let seatStatusReading = false;
+setInterval(async () => {
+  if (!win || seatStatusReading) return;
+  const contents = selectedTab()?.view?.webContents;
+  let status = null;
+  if (contents && !contents.isDestroyed() && TICKETMASTER_EVENT.test(contents.getURL())) {
+    seatStatusReading = true;
+    status = await inSeatWorld(contents, 'window.__fleetSeatStatus ?? null');
+    seatStatusReading = false;
+  }
+  const key = JSON.stringify(status);
+  if (key !== seatStatusSent) { seatStatusSent = key; win?.webContents.send('seat-status', status); }
+}, 1000);
+
+ipcMain.on('order:pin', (_event, order) => {
+  pinnedSeatOrder = order && typeof order === 'object' ? order : null;
+  for (const tab of tabs) maybeInjectSeatMatcher(tab, tab.view?.webContents.getURL());
+});
 ipcMain.on('orders:test-alarm', () => orderAlert('TabSolo order alarm', 'This is how a new order is announced.'));
 
 function startLiveOrders() {
@@ -1047,16 +1060,14 @@ async function startSession(newConfig) {
   sendState();
   saveSessionState();
   // Now that a pool and tabs exist, the watcher can open order tabs safely.
-  if (settings.autoOpenOrders) startOrderWatcher();
-  if (settings.ordersPage) startLiveOrders();
+  if (settings.ordersPage || settings.autoOpenOrders) startLiveOrders();
 }
 
 // keepSnapshot: closing the window (esp. on macOS, where the app stays alive) must leave the saved
 // tabs on disk so the next launch can still offer "Restore N tabs?". Only an explicit "Start Over"
 // clears the snapshot.
 function endSession({ keepSnapshot = false } = {}) {
-  stopOrderWatcher(); // no session to open order tabs into
-  stopLiveOrders();
+  stopLiveOrders(); // no session to open order tabs into
   for (const tab of tabs) destroyTab(tab);
   tabs = [];
   groups = [];
@@ -1418,15 +1429,46 @@ const SEAT_FACETS = /^https:\/\/[a-z0-9.-]+\.ticketmaster\.[a-z.]+\/api\/ismds\/
 // Ticketmaster's standard-sale availability; the body is binary, the page decodes it.
 const SEAT_STANDARD = /^https:\/\/[a-z0-9.-]+\.ticketmaster\.[a-z.]+\/avsc\/events\/[^/]+\/availability/i;
 const SEAT_WORLD = 7302; // an isolated world, as for human input: page scripts can't see the price list
+// Runs code in that world through the tab's preload, which doesn't wait for the page to stop loading.
+let seatWorldNext = 0;
+const seatWorldPending = new Map();
+ipcMain.on('fleet:seat-world-done', (_event, id, value) => { seatWorldPending.get(id)?.(value); seatWorldPending.delete(id); });
+function inSeatWorld(contents, code) {
+  if (!contents || contents.isDestroyed()) return Promise.resolve(null);
+  const id = ++seatWorldNext;
+  return new Promise((resolve) => {
+    seatWorldPending.set(id, resolve);
+    setTimeout(() => { if (seatWorldPending.delete(id)) resolve(null); }, 5000); // page gone or navigating
+    contents.send('fleet:seat-world', id, code);
+  });
+}
+
+// Enumerated TLDs: the old `[a-z.]+` branch let `ticketmaster.evil.com` slip through and inject the
+// live order record into an attacker's origin on a redirect chain. Real event pages put the event's
+// name first (/ali-siddiq-…-12-11-2026/event/0D00…), so one name segment may come before /event/.
+const TICKETMASTER_EVENT = /^https:\/\/(www\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\/([^/?#]+\/)?(event|resale|exchange|t)\//i;
+// The order pinned in the window: its section and row are marked on any tab showing its event.
+let pinnedSeatOrder = null;
+const eventIdOf = (url) => /\/event\/([^/?#]+)/i.exec(String(url ?? ''))?.[1]?.toUpperCase() ?? null;
 
 function maybeInjectSeatMatcher(tab, url) {
-  const payload = tabOrderPayload.get(tab);
-  if (!payload || !url) return;
-  // Enumerated TLDs: the old `[a-z.]+` branch let `ticketmaster.evil.com` slip through and inject
-  // the live order record into an attacker's origin on a redirect chain.
-  if (!/^https:\/\/(www\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\/(event|resale|exchange|t)\//i.test(url)) return;
+  if (!url || !TICKETMASTER_EVENT.test(url)) return;
+  // A tab's own order first; else the pinned order, when this page is its event (or, its event page
+  // unknown, when this is the tab in front, where the rep is working it).
+  const pinnedId = eventIdOf(pinnedSeatOrder?.event_url);
+  // The saved event link can name another listing of the same show (presale, a redirect): when no tab
+  // shows that exact event, the tab in front is where the rep is working the order.
+  const exactTab = pinnedId && tabs.some((t) => eventIdOf(t.view?.webContents.getURL()) === pinnedId);
+  const pinnedFits = pinnedSeatOrder && (exactTab ? eventIdOf(url) === pinnedId : tab === selectedTab());
+  const payload = tabOrderPayload.get(tab) ?? (pinnedFits ? pinnedSeatOrder : null);
+  if (!payload) return;
   const script = buildSeatMatchScript(payload);
-  tab.view.webContents.executeJavaScript(script, true).catch(() => {});
+  // Isolated world: the page shares the DOM but can't read the order or see this script. One send waits
+  // at a time (a loading page holds it back); the script itself skips an order it already shows.
+  if (tab.seatMatchSending === script) return;
+  tab.seatMatchSending = script;
+  inSeatWorld(tab.view.webContents, script)
+    .finally(() => { if (tab.seatMatchSending === script) tab.seatMatchSending = null; });
 }
 
 function createView(tab) {
@@ -1538,9 +1580,17 @@ function createView(tab) {
       prices.standard ||= SEAT_STANDARD.test(params.response.url);
     }
     if (method !== 'Network.loadingFinished' || !prices.requests.delete(params.requestId)) return;
+    // One paint at a time, then one more with whatever arrived meanwhile: Ticketmaster sends prices often.
     const paint = () => {
-      const script = buildSeatPriceScript(prices);
-      if (script && tab.seatPrices === prices) return contents.executeJavaScriptInIsolatedWorld(SEAT_WORLD, [{ code: script }]);
+      if (prices.painting) { prices.again = true; return prices.painting; }
+      prices.painting = (async () => {
+        do {
+          prices.again = false;
+          const script = buildSeatPriceScript(prices);
+          if (script && tab.seatPrices === prices) await inSeatWorld(contents, script);
+        } while (prices.again && tab.seatPrices === prices && !contents.isDestroyed());
+      })().finally(() => { prices.painting = null; });
+      return prices.painting;
     };
     try {
       const { body, base64Encoded } = await contents.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
@@ -1654,7 +1704,7 @@ function createView(tab) {
 // timezone doesn't add up. Each tab's pages get that proxy's timezone through Chromium's timezone
 // override, so the computer's clock is never changed and two proxies in different zones don't share
 // one clock. The lookup runs before the first page load; later navigations keep the same override.
-// Settings → "Set the clock to the proxies' timezone".
+// Settings → "Match each tab's clock to its proxy".
 
 const TZ_LOOKUPS = process.env.TABSOLO_TZ_LOOKUP_URL
   ? [process.env.TABSOLO_TZ_LOOKUP_URL]
@@ -3166,6 +3216,7 @@ function selectedTab() {
 function selectTab(id) {
   selectedId = id;
   const tab = selectedTab();
+  if (tab && pinnedSeatOrder) maybeInjectSeatMatcher(tab, tab.view?.webContents.getURL());
   if (tab) tab.timerDone = false;
   showSelected();
   // Background tabs stay muted; the active tab unmutes. Toggle only shifts audio, never navigates.
@@ -3858,7 +3909,7 @@ async function testSeatMatchOnSelectedTab(payload) {
   const fakeOrder = fakeOrderFromTestPayload(payload);
   tabOrderPayload.set(tab, fakeOrder);
   try {
-    await contents.executeJavaScript(buildSeatMatchScript(fakeOrder), true);
+    await inSeatWorld(contents, buildSeatMatchScript(fakeOrder));
     return { ok: true };
   } catch (error) {
     return { error: error?.message || 'Script injection failed.' };
@@ -4579,12 +4630,8 @@ function saveSettings(input) {
   }
   writeData('settings.json', settings);
   if (typeof input?.matchProxyTimezone === 'boolean') clockSettingChanged();
-  if (typeof input?.autoOpenOrders === 'boolean') {
-    if (settings.autoOpenOrders && mode === 'browser') startOrderWatcher();
-    else stopOrderWatcher();
-  }
-  if (typeof input?.ordersPage === 'boolean') {
-    if (settings.ordersPage && mode === 'browser') startLiveOrders();
+  if (typeof input?.autoOpenOrders === 'boolean' || typeof input?.ordersPage === 'boolean') {
+    if ((settings.ordersPage || settings.autoOpenOrders) && mode === 'browser') startLiveOrders();
     else stopLiveOrders();
   }
   if (autoUpdater) {

@@ -625,7 +625,7 @@ function detailRow(label, value, { copy = value, masked = false, extra = [] } = 
   row.className = 'pd-row';
   const name = Object.assign(document.createElement('span'), { className: 'pd-label', textContent: label });
   const field = Object.assign(document.createElement('input'), {
-    type: masked ? 'password' : 'text', readOnly: true, value: value ?? '', tabIndex: -1,
+    type: masked ? 'password' : 'text', readOnly: true, value: value ?? '', tabIndex: -1, title: masked ? '' : value ?? '',
   });
   field.className = 'pd-value';
   field.setAttribute('aria-label', label); // the pd-label span isn't programmatically tied to the field
@@ -779,7 +779,7 @@ function renderProfileDetails(profile, tab) {
           className: 'pd-notes pd-warning',
           textContent: tab.pageZone
             ? `⚠ This proxy is in ${tab.timezone}, but this tab's clock is ${tab.pageZone}. Reload the tab.`
-            : `⚠ This proxy is in ${tab.timezone}, but this tab is still using this computer's clock. Turn on "Set the clock to the proxies' timezone" in Settings.`,
+            : `⚠ This proxy is in ${tab.timezone}, but this tab is still using this computer's clock. Turn on "Match each tab's clock to its proxy" in Settings.`,
         }));
       }
     }
@@ -968,7 +968,7 @@ profileMenu.addEventListener('click', async (event) => {
     if (result.errors?.length) showNotice(result.errors.join(' '));
   } else if (action === 'open-url' && profile.url) {
     command('setProfile', state.selectedId, { profileId: profile.id, url: profile.url });
-  } else if (action === 'clear-cookies' && confirm(`Clear "${profile.profile}"'s cookies? It will be logged out of every site in all its tabs.`)) {
+  } else if (action === 'clear-cookies' && await ask({ title: `Clear ${profile.profile}'s cookies?`, text: 'It will be signed out of every site, in all its tabs.', yes: 'Clear cookies', danger: true })) {
     if (selectedTab()?.profileId !== profile.id) command('setProfile', state.selectedId, profile.id);
     command('clearProfileCookies', state.selectedId);
   } else if (action === 'duplicate') {
@@ -981,7 +981,7 @@ profileMenu.addEventListener('click', async (event) => {
     // Secrets (password, cards, resolvers, OTP keys) can't be read in the renderer, so the copy has
     // none — say so rather than letting the user think it can log in.
     showNotice(`Duplicated ${profile.profile}. Re-enter its password, cards and OTP keys — secrets aren't copied.`);
-  } else if (action === 'delete' && confirm(`Delete profile "${profile.profile}"? Its logins and site data are deleted too.`)) {
+  } else if (action === 'delete' && await ask({ title: `Delete ${profile.profile}?`, text: 'Its saved logins and site data are deleted too. This cannot be undone.', yes: 'Delete', danger: true })) {
     await window.fleet.deleteProfiles([profile.id]);
     showNotice(`Deleted ${profile.profile}.`);
   }
@@ -1024,7 +1024,7 @@ document.addEventListener('keydown', (event) => {
 // ---------- Dialogs ----------
 
 // Tab pages are drawn above this window's UI, so main hides the page while any dialog is open.
-const MODALS = ['#shortcuts-sheet', '#settings-sheet', '#orders-sheet', '#group-sheet', '#seat-test-sheet', '#palette', '#playbooks-sheet', '#recording-review-sheet'];
+const MODALS = ['#confirm-order-sheet', '#shortcuts-sheet', '#settings-sheet', '#orders-sheet', '#group-sheet', '#seat-test-sheet', '#palette', '#playbooks-sheet', '#recording-review-sheet'];
 let modalOpener = null;
 function setModal(selector, open) {
   const el = $(selector);
@@ -1157,7 +1157,7 @@ window.addEventListener('keydown', async (event) => {
 });
 
 $('#shortcuts-reset')?.addEventListener('click', async () => {
-  if (!confirm('Restore every shortcut to its default?')) return;
+  if (!(await ask({ title: 'Reset all shortcuts?', text: 'Every keyboard shortcut goes back to its default.', yes: 'Reset' }))) return;
   const result = await window.fleet.resetShortcuts();
   if (result?.current) {
     shortcutsData.current = result.current;
@@ -1322,7 +1322,7 @@ $('#playbooks-list')?.addEventListener('click', async (event) => {
   }
   const deleteId = event.target.closest('[data-delete-id]')?.dataset.deleteId;
   if (deleteId) {
-    if (!confirm('Delete this playbook? Cannot be undone.')) return;
+    if (!(await ask({ title: 'Delete this playbook?', text: 'This cannot be undone.', yes: 'Delete', danger: true }))) return;
     await window.fleet.deletePlaybook(deleteId);
     renderPlaybooks();
   }
@@ -1589,9 +1589,31 @@ async function openSettings() {
   updateInfo = await window.fleet.getUpdateInfo();
   renderUpdates();
   setModal('#settings-sheet', true);
-  renderLicense();
   $('#settings-close').focus();
+  await renderLicense().catch(() => {}); // it shows or hides the License section
+  renderSettingsNav();
 }
+
+// The menu down the side of Settings: one entry per section shown, and it follows the scroll.
+const settingsSections = () => [...document.querySelectorAll('#settings-body > .settings-group:not([hidden])')];
+function renderSettingsNav() {
+  $('#settings-nav').replaceChildren(...settingsSections().map((section, i) => {
+    const button = Object.assign(document.createElement('button'), { type: 'button', textContent: section.querySelector('h3').textContent });
+    button.addEventListener('click', () => section.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+    button.classList.toggle('active', i === 0);
+    return button;
+  }));
+  markSettingsSection();
+}
+function markSettingsSection() {
+  const body = $('#settings-body');
+  const sections = settingsSections();
+  const top = body.getBoundingClientRect().top + 24;
+  let at = sections.findLastIndex((section) => section.getBoundingClientRect().top <= top);
+  if (body.scrollTop + body.clientHeight >= body.scrollHeight - 4) at = sections.length - 1; // the last ones may never reach the top
+  [...$('#settings-nav').children].forEach((button, i) => button.classList.toggle('active', i === Math.max(0, at)));
+}
+$('#settings-body').addEventListener('scroll', markSettingsSection, { passive: true });
 
 window.fleet.onUpdateStatus((info) => {
   updateInfo = info;
@@ -1614,7 +1636,7 @@ $('#license-manage').addEventListener('click', async () => {
     : 'Can’t open the subscription page. Check your connection and try again.', 6000);
 });
 $('#license-deactivate').addEventListener('click', async () => {
-  if (!confirm('Deactivate TabSolo on this computer?\n\nAll tabs close and TabSolo restarts. You can activate here again with your license key.')) return;
+  if (!(await ask({ title: 'Deactivate TabSolo on this computer?', text: 'All tabs close and TabSolo restarts. You can activate here again with your license key.', yes: 'Deactivate', danger: true }))) return;
   const button = $('#license-deactivate');
   button.disabled = true;
   const result = await window.fleet.deactivateLicense();
@@ -1791,17 +1813,33 @@ setInterval(() => {
 
 const filled = (value) => value !== null && value !== undefined && value !== '';
 const seatText = (order) => order.seats ?? [order.low_seat, order.high_seat].filter(filled).filter((seat, i, all) => all.indexOf(seat) === i).join('–');
-// Only what filling the order needs; everything else is on the Orders page.
-const ORDER_ROWS = [
-  ['Tickets', [
-    ['Event', (o) => o.event_name], ['When', (o) => eventDate(o.occurs_at)], ['Venue', (o) => [o.venue_name ?? o.venue, o.city].filter(Boolean).join(', ')],
-    ['Section', (o) => o.section], ['Row', (o) => o.row], ['Seats', seatText], ['Qty', (o) => o.quantity], ['Event link', (o) => o.event_url],
-  ]],
-  ['Order', [['Order #', (o) => o.order_id], ['Problem', (o) => o.error_reason], ['Send to', (o) => o.transfer_to_email]]],
-];
+/** Fan or broker inventory (or standard), from the listing tags Automatiq keeps on the order, as the portal reads them. */
+function inventoryKind(order) {
+  const tags = order.last_seen_inventory_tags ?? order.inventory_tags;
+  const text = (Array.isArray(tags) ? tags.join(' ') : String(tags ?? '')).toUpperCase();
+  if (text.includes('BROKER')) return { key: 'broker', label: 'Broker' };
+  if (text.includes('RESALE') || text.includes('FAN')) return { key: 'fan', label: 'Fan' };
+  if (text.includes('STANDARD')) return { key: 'standard', label: 'Standard' };
+  return null;
+}
+const kindBadge = (order) => {
+  const kind = inventoryKind(order);
+  return kind ? Object.assign(document.createElement('span'), { className: `kind-badge k-${kind.key}`, textContent: kind.label, title: `${kind.label} inventory` }) : '';
+};
 
 /** Shows the selected tab's order on the note, or puts the note away when the tab has none. */
+// The pinned order goes to main too, which marks its section and row on the tab showing its event.
+let pinSent = '';
+function sendPinnedOrder() {
+  const order = pinnedOrder && { ...pinnedOrder, ...orderDetails.get(String(pinnedOrder.id))?.order };
+  const key = order ? JSON.stringify([order.id, order.event_url, order.section, order.row, order.low_seat, order.high_seat]) : '';
+  if (key === pinSent) return;
+  pinSent = key;
+  window.fleet.pinOrder(order ? JSON.parse(JSON.stringify(order)) : null);
+}
+
 function renderOrderNote() {
+  sendPinnedOrder();
   const held = heldOrder();
   orderSection.hidden = !held;
   $in('#order-unpin').hidden = !pinnedOrder;
@@ -1824,6 +1862,32 @@ function renderOrderNote() {
 }
 const $in = (selector) => orderSection.querySelector(selector);
 
+// ---------- How long an order takes ----------
+// The clock starts when a rep opens an order and stops when it's confirmed or marked Done (kept in main).
+const orderTimes = new Map(); // order id -> { startedAt, doneAt }
+const took = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`;
+};
+function orderClock(times) {
+  if (!times?.startedAt) return '';
+  const span = Object.assign(document.createElement('span'), { className: 'order-clock' });
+  span.dataset.started = times.startedAt;
+  if (times.doneAt) Object.assign(span, { textContent: `✓ ${took(times.doneAt - times.startedAt)}`, title: 'Time from opening this order to finishing it' });
+  else Object.assign(span, { textContent: `⏱ ${took(Date.now() - times.startedAt)}`, title: 'Time since this order was opened' });
+  if (times.doneAt) span.dataset.done = times.doneAt;
+  return span;
+}
+setInterval(() => {
+  for (const el of new Set([...document.querySelectorAll('.order-clock:not([data-done])'), ...orderSection.querySelectorAll('.order-clock:not([data-done])')])) {
+    el.textContent = `⏱ ${took(Date.now() - Number(el.dataset.started))}`;
+  }
+}, 1000);
+/** Opening an order starts its clock (once: an order already being worked keeps its start). */
+function startOrderClock(order) {
+  if (order && (order.localStatus ?? 'new') === 'new' && !orderTimes.get(String(order.id))?.startedAt) window.fleet.setOrderStatus(order.id, 'working');
+}
+
 function drawOrder(held) {
   const section = orderSection;
   const latest = orderDetails.get(String(held.id));
@@ -1832,23 +1896,44 @@ function drawOrder(held) {
   section.dataset.order = held.id;
   const order = { ...held, ...latest?.order };
   // Rebuild only when what is shown changed, so a refresh never disturbs a selection or a scroll.
-  const key = JSON.stringify([order, latest?.error, latest?.portalError, armed.id === String(order.id)]);
+  const times = orderTimes.get(String(order.id));
+  const key = JSON.stringify([order, latest?.error, latest?.portalError, times]);
   if (section.dataset.key === key) return;
   section.dataset.key = key;
-  $in('#order-title').textContent = `Order #${order.order_id ?? order.id ?? ''}`;
+  const el = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 
-  const meta = document.createElement('div');
-  meta.className = 'order-meta';
-  meta.append(statusPill(order.status), untilEvent(order.occurs_at) ?? '');
-  const rows = [meta];
-  if (order.issue_note) rows.push(Object.assign(document.createElement('p'), { className: 'order-issue', textContent: `Flagged: ${order.issue_note}` }));
-  const actions = document.createElement('div');
-  actions.className = 'pd-actions';
+  // The title bar is the whole note when folded, so it says what the order is at a glance.
+  $in('#order-title').replaceChildren(
+    el('span', { className: `status-dot s-${order.status ?? 'unknown'}`, title: titleCase(order.status ?? '') }),
+    el('span', { className: 'note-summary', title: `Order #${order.order_id ?? order.id ?? ''}`, textContent: [order.event_name ?? `#${order.order_id ?? order.id ?? ''}`, order.section && `Sec ${order.section}`, order.row && `Row ${order.row}`].filter(Boolean).join(' · ') }),
+    kindBadge(order),
+  );
+
+  const rows = [];
+  const head = el('div', { className: 'note-event' });
+  head.append(el('span', { textContent: [eventDate(order.occurs_at), [order.venue_name ?? order.venue, order.city].filter(Boolean).join(', ')].filter(Boolean).join(' · ') }));
+  const meta = el('div', { className: 'order-meta' });
+  meta.append(statusPill(order.status), orderClock(times), untilEvent(order.occurs_at) ?? '', kindBadge(order), order.marketplace ? el('span', { textContent: titleCase(order.marketplace) }) : '');
+  rows.push(head, meta, el('p', { id: 'order-seat-status', className: 'seat-status', hidden: true }));
+  if (order.issue_note) rows.push(el('p', { className: 'order-issue', textContent: `Flagged: ${order.issue_note}. Clear the flag in the portal to confirm.` }));
+
+  // The seats, big: each one copies with a click.
+  const seats = el('div', { className: 'seat-chips' });
+  for (const [label, value] of [['Sec', order.section], ['Row', order.row], ['Seats', seatText(order)], ['Qty', order.quantity]]) {
+    if (!filled(value)) continue;
+    const chip = iconButton('', 'copy', `Copy ${label}`, { value, label });
+    chip.className = 'seat-chip';
+    chip.append(el('small', { textContent: label }), el('b', { textContent: String(value) }));
+    seats.append(chip);
+  }
+  rows.push(seats);
+
+  const actions = el('div', { className: 'pd-actions' });
   // Opens in the tab in front: the event page when known, else a Ticketmaster search for it.
   const eventURL = /^https:\/\//i.test(order.event_url ?? '') ? order.event_url : null;
   const target = eventURL ?? (order.event_name && `https://www.ticketmaster.com/search?q=${encodeURIComponent(order.event_name)}`);
   if (target) actions.append(Object.assign(iconButton(eventURL ? 'Open event' : 'Search event', 'open-event', `Open ${eventURL ? 'the event page' : 'a Ticketmaster search for it'} in this tab`, { value: target }), { className: 'primary-soft' }));
-  if (eventURL) actions.append(iconButton('⧉ Link', 'copy', 'Copy the event link', { value: eventURL, label: 'the event link' }));
+  if (eventURL) actions.append(iconButton('⧉ Link', 'copy', `Copy the event link: ${eventURL}`, { value: eventURL, label: 'the event link' }));
   if (NEEDS_ACTION.includes(order.status)) {
     const confirmIt = confirmButton(order);
     confirmIt.dataset.action = 'confirm-order';
@@ -1856,11 +1941,9 @@ function drawOrder(held) {
   }
   actions.append(iconButton('↻', 'refresh-order', 'Get the latest from Automatiq now'));
   rows.push(actions);
-  for (const [title, fields] of ORDER_ROWS) {
-    const shown = fields.map(([label, read]) => [label, read(order)]).filter(([, value]) => filled(value));
-    if (!shown.length) continue;
-    rows.push(detailHeading(title), ...shown.map(([label, value]) => detailRow(label, String(value))));
-  }
+
+  const facts = [['Order #', order.order_id], ['Send to', order.transfer_to_email], ['Problem', order.error_reason && titleCase(order.error_reason)]].filter(([, value]) => filled(value));
+  for (const [label, value] of facts) rows.push(detailRow(label, String(value)));
   if (order.accounts?.length) {
     rows.push(detailHeading('Accounts with tickets'), ...order.accounts.slice(0, 3).map((account) => {
       const row = detailRow(`${account.tickets} tix`, account.email);
@@ -1869,9 +1952,29 @@ function drawOrder(held) {
     }));
   }
   const problem = latest?.error ?? latest?.portalError;
-  if (problem) rows.push(Object.assign(document.createElement('p'), { className: 'hint', textContent: problem }));
+  if (problem) rows.push(el('p', { className: 'hint', textContent: problem }));
   $in('#order-rows').replaceChildren(...rows);
+  showSeatStatus();
 }
+
+// What the seat finder found on the page in front, for the order shown: one line here instead of a box
+// on the page.
+let seatStatus = null;
+function showSeatStatus() {
+  const line = $in('#order-seat-status');
+  if (!line) return;
+  const held = heldOrder();
+  const mine = seatStatus && held && String(seatStatus.orderId) === String(held.order_id ?? held.id);
+  line.hidden = !mine;
+  if (!mine) return;
+  line.textContent = seatStatus.text;
+  line.style.setProperty('--tone', seatStatus.tone);
+}
+window.fleet.onSeatStatus((status) => {
+  seatStatus = status;
+  showSeatStatus();
+  renderOrderNote(); // the note is as tall as what it shows
+});
 
 orderSection.addEventListener('click', (event) => {
   const button = event.target.closest('button[data-action]');
@@ -1902,47 +2005,63 @@ orderSection.addEventListener('click', (event) => {
 /** The Confirm button for an order, as in the portal: off while the order is flagged there. */
 function confirmButton(order) {
   const button = Object.assign(document.createElement('button'), {
-    type: 'button', className: 'primary-soft', textContent: 'Confirm', disabled: Boolean(order.issue_note),
+    type: 'button', className: 'confirm-btn', textContent: order.issue_note ? 'Flagged' : 'Confirm', disabled: Boolean(order.issue_note),
     title: order.issue_note ? `Flagged in the portal (${order.issue_note}). Clear the flag there first.` : 'Confirm this sale in Automatiq',
   });
   button.dataset.confirm = order.id;
-  // A list redrawn between the two clicks keeps showing that the first one counted.
-  if (armed.id === String(order.id) && Date.now() - armed.at < CONFIRM_ARMED_MS) {
-    Object.assign(button, { textContent: 'Click again', title: 'Click once more to confirm this order' });
-    button.classList.add('armed');
-  }
   return button;
 }
 
+/**
+ * Asks a yes/no question in TabSolo's own window (not the system popup): a title, optional facts, a line
+ * of what happens, and Cancel as the safe default. Resolves true only for the yes button.
+ */
+let confirmAnswer = null;
+function ask({ title, text = '', facts = [], yes = 'OK', danger = false }) {
+  confirmAnswer?.(false); // one closed by Esc never answered
+  $('#confirm-order-title').textContent = title;
+  const list = $('#confirm-order-facts');
+  list.replaceChildren(...facts.filter(([, v]) => v).flatMap(([k, v]) => [
+    Object.assign(document.createElement('dt'), { textContent: k }), Object.assign(document.createElement('dd'), { textContent: String(v) }),
+  ]));
+  list.hidden = !list.childElementCount;
+  $('#confirm-order-text').textContent = text;
+  const button = $('#confirm-order-yes');
+  button.textContent = yes;
+  button.classList.toggle('danger-yes', danger);
+  button.disabled = true; // the double-click that opened this window can't also say yes
+  setTimeout(() => { button.disabled = false; }, 600);
+  setModal('#confirm-order-sheet', true);
+  $('#confirm-order-cancel').focus();
+  return new Promise((resolve) => { confirmAnswer = resolve; });
+}
 /** Confirms the sale in Automatiq after asking: TabSolo cannot take a confirmation back. */
-// Confirm takes two separate clicks on the same button, then a yes in the dialog: the first click
-// only arms it. A stray click, a double-click or a list that moved under the pointer confirms nothing.
-const CONFIRM_ARMED_MS = 5000;
-const CONFIRM_SETTLE_MS = 700; // a second click sooner than this is the same double-click
-const armed = { id: null, at: 0 };
-const redrawConfirms = () => { renderOrders(); renderPanel(); };
+function askConfirmOrder(order) {
+  const mp = titleCase(order.marketplace || 'the marketplace');
+  return ask({
+    title: `Confirm order #${order.order_id}?`, yes: 'Confirm order',
+    facts: [['Event', order.event_name], ['When', eventDate(order.occurs_at)], ['Seats', seatsOf(order)], ['Qty', order.quantity], ['Total', money(order.total)], ['Sold on', mp]],
+    text: `This tells ${mp} the tickets will be delivered. It cannot be undone here.`,
+  });
+}
+function answerConfirm(yes) {
+  const answer = confirmAnswer;
+  confirmAnswer = null;
+  setModal('#confirm-order-sheet', false);
+  answer?.(yes);
+}
+$('#confirm-order-yes').addEventListener('click', () => answerConfirm(true));
+$('#confirm-order-cancel').addEventListener('click', () => answerConfirm(false));
+$('#confirm-order-sheet').addEventListener('click', (event) => { if (event.target === event.currentTarget) answerConfirm(false); });
 
 async function confirmOrder(order) {
-  if (!order || order.issue_note) return;
-  const now = Date.now();
-  if (armed.id !== String(order.id) || now - armed.at > CONFIRM_ARMED_MS) {
-    Object.assign(armed, { id: String(order.id), at: now });
-    redrawConfirms();
-    setTimeout(() => {
-      if (armed.id !== String(order.id) || Date.now() - armed.at < CONFIRM_ARMED_MS) return;
-      armed.id = null;
-      redrawConfirms();
-    }, CONFIRM_ARMED_MS);
-    return;
-  }
-  if (now - armed.at < CONFIRM_SETTLE_MS) return;
-  armed.id = null;
-  redrawConfirms();
-  const seats = [order.section && `Sec ${order.section}`, order.row && `Row ${order.row}`, order.quantity && `Qty ${order.quantity}`].filter(Boolean).join(' · ');
-  if (!confirm(`Confirm order #${order.order_id}?\n\n${order.event_name ?? ''}\n${seats}\n\nThis tells ${titleCase(order.marketplace || 'the marketplace')} the tickets will be delivered. It cannot be undone here.`)) return;
+  if (!order || order.issue_note || !$('#confirm-order-sheet').hidden) return;
+  if (!(await askConfirmOrder(order))) return;
   const result = await window.fleet.confirmOrder(order.id);
   if (result.error) return showNotice(result.error, 8000);
-  showNotice(`Order #${order.order_id} confirmed.`);
+  const startedAt = orderTimes.get(String(order.id))?.startedAt;
+  window.fleet.setOrderStatus(order.id, 'handled'); // confirmed is done: stops its clock
+  showNotice(`Order #${order.order_id} confirmed${startedAt ? ` · bought in ${took(Date.now() - startedAt)}` : ''}.`);
   // Show the new status now, here and on the Orders screen, without waiting for the next refresh.
   refreshOrder(order.id);
   if (!$('#orders-sheet').hidden) loadOrders(true);
@@ -1965,7 +2084,7 @@ window.fleet.getLicenseInfo().then(({ key, plan, dev }) => {
 
 // ---------- The Orders page that is always there ----------
 
-// With "Keep an Orders page" on, an Orders tab sits before the other tabs. Its page opens under the
+// With "Show the Orders tab" on, an Orders tab sits before the other tabs. Its page opens under the
 // tab strip, so the tabs stay one click away, and main sends it the list every few seconds.
 let ordersAllowed = false;
 const ordersKept = () => ordersAllowed && updateInfo.settings.ordersPage === true;
@@ -1975,6 +2094,7 @@ function renderOrdersTab() {
   const sheet = $('#orders-sheet');
   tab.hidden = !ordersKept();
   $('#orders-open').hidden = !ordersAllowed || !tab.hidden; // the tab replaces the toolbar button
+  $('#orders-close').hidden = !tab.hidden;
   if (tab.hidden) $('#orders-live').textContent = '';
   const open = !tab.hidden && !sheet.hidden;
   tab.setAttribute('aria-selected', String(open));
@@ -2173,6 +2293,9 @@ function showOrders(result) {
   orderState.error = result.error ?? null;
   orderState.needsSetup = Boolean(result.needsSetup);
   orderState.orders = result.orders ?? [];
+  for (const o of orderState.orders) if (o.localTimes) orderTimes.set(String(o.id), o.localTimes);
+  const avg = result.buyTimes;
+  if (avg) $('#orders-buytime').textContent = avg.count ? `Avg time to buy today: ${took(avg.average)} (${avg.count} order${avg.count === 1 ? '' : 's'})` : '';
   orderState.selected = orderState.orders.find((o) => o.id === orderState.selected?.id) ?? null;
   renderOrders();
 }
@@ -2228,6 +2351,7 @@ function renderOrders() {
     const row = document.createElement('tr');
     row.dataset.id = o.id;
     row.classList.toggle('selected', o.id === orderState.selected?.id);
+    row.classList.toggle('kb-focus', o.id === orderCursor);
     row.classList.add(`order-${o.localStatus ?? 'new'}`);
     const cell = (text, className = '') => Object.assign(document.createElement('td'), { textContent: text ?? '', className });
     // Dedicated narrow cell for the status dot so it stays vertically centered with the row and
@@ -2246,6 +2370,7 @@ function renderOrders() {
     ordered.append(
       Object.assign(document.createElement('strong'), { textContent: relativeAge(o.order_date) }),
       Object.assign(document.createElement('span'), { className: 'mono', textContent: `#${o.order_id ?? ''}` }),
+      orderClock(orderTimes.get(String(o.id))),
     );
     const event = document.createElement('td');
     event.className = 'event';
@@ -2261,24 +2386,19 @@ function renderOrders() {
     );
     const action = document.createElement('td');
     const holder = profileHolding(o);
-    const search = Object.assign(document.createElement('button'), {
-      className: 'search-event', textContent: holder ? `Open as ${holder.profile}` : 'Open', disabled: !o.event_name,
-      title: `${directURLOf(o) ? 'Open the event page' : `Search “${o.event_name ?? ''}” on Ticketmaster`} ${holder ? `signed in as ${holder.profile}, which holds tickets to it` : '(asks which profile to use)'}`,
-    });
-    search.dataset.open = o.id;
+    row.title = `Click to ${directURLOf(o) ? 'open the event page' : `search “${o.event_name ?? ''}” on Ticketmaster`}${holder ? `, signed in as ${holder.profile}, which holds tickets to it` : ''}. The order stays pinned beside it.`;
+    if (holder) event.append(Object.assign(document.createElement('span'), { className: 'holder-tag', textContent: `as ${holder.profile}` }));
     const done = Object.assign(document.createElement('button'), {
       className: 'order-handled-btn',
       textContent: o.localStatus === 'handled' ? '↩︎ Reopen' : '✓ Done',
       title: o.localStatus === 'handled' ? 'Mark this order as new again' : 'Mark this order as handled',
     });
     done.dataset.markHandled = o.id;
-    action.append(confirmButton(o), search);
-    if (directURLOf(o)) {
-      const link = Object.assign(document.createElement('button'), { className: 'order-handled-btn', textContent: '⧉ Link', title: `Copy the event link: ${directURLOf(o)}` });
-      link.dataset.copyLink = directURLOf(o);
-      action.append(link);
-    }
-    action.append(done);
+    const link = Object.assign(document.createElement('button'), { className: 'order-handled-btn', textContent: '⧉ Link', title: `Copy the event link: ${directURLOf(o)}` });
+    if (directURLOf(o)) link.dataset.copyLink = directURLOf(o);
+    else link.style.visibility = 'hidden'; // keeps the buttons in line row to row
+    action.className = 'order-actions';
+    action.append(link, confirmButton(o), done);
     const marketplace = document.createElement('td');
     const pill = document.createElement('span');
     pill.className = `marketplace-pill mp-${(o.marketplace || 'unknown').replace(/[^a-z0-9_]/gi, '-').toLowerCase()}`;
@@ -2286,6 +2406,7 @@ function renderOrders() {
     marketplace.append(pill);
     // A problem order looks like any other row otherwise.
     if (o.status && o.status !== 'invoiced') marketplace.append(' ', statusPill(o.status));
+    if (inventoryKind(o)) marketplace.append(' ', kindBadge(o));
     row.append(
       dotCell, ordered, event, when, cell(seatsOf(o)), cell(o.quantity, 'num'), cell(money(o.total), 'num'),
       marketplace, action,
@@ -2326,7 +2447,7 @@ function renderOrderDetail() {
   const head = el('header');
   head.append(el('h3', { textContent: order.event_name ?? `Order ${order.order_id}` }), el('button', { className: 'icon', textContent: '×', title: 'Close details', id: 'order-detail-close' }));
   const meta = el('div', { className: 'detail-meta' });
-  meta.append(statusPill(order.status), el('span', { textContent: `${titleCase(order.marketplace)} · #${order.order_id}` }));
+  meta.append(statusPill(order.status), kindBadge(order), el('span', { textContent: `${titleCase(order.marketplace)} · #${order.order_id}` }));
   panel.replaceChildren(head, meta, el('p', { className: 'detail-when', textContent: [eventDate(order.occurs_at), untilEvent(order.occurs_at)].filter(Boolean).join(' — ') }));
   if (order.issue_note) panel.append(el('p', { className: 'order-issue', textContent: `Flagged: ${order.issue_note}` }));
 
@@ -2362,7 +2483,7 @@ function renderOrderDetail() {
     list.append(el('dt', { textContent: label }), dd);
   }
   panel.append(list);
-  if (NEEDS_ACTION.includes(order.status)) panel.append(Object.assign(confirmButton(order), { className: 'primary-soft detail-confirm' }));
+  if (NEEDS_ACTION.includes(order.status)) panel.append(Object.assign(confirmButton(order), { className: 'confirm-btn detail-confirm' }));
 }
 
 async function openOrders() {
@@ -2371,16 +2492,32 @@ async function openOrders() {
 }
 
 $('#orders-open').addEventListener('click', openOrders);
+// The Orders page by keyboard: ↑/↓ move, Enter opens, C copies the event link.
+let orderCursor = null;
+document.addEventListener('keydown', (event) => {
+  if ($('#orders-sheet').hidden || !$('#confirm-order-sheet').hidden || event.metaKey || event.ctrlKey || event.altKey || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  const orders = visibleOrders();
+  const at = orders.findIndex((o) => o.id === orderCursor);
+  const current = orders[at];
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    orderCursor = orders[Math.max(0, Math.min(orders.length - 1, at + (event.key === 'ArrowDown' ? 1 : -1)))]?.id ?? null;
+    renderOrders();
+    $('#orders-table tbody tr.kb-focus')?.scrollIntoView({ block: 'nearest' });
+  } else if (event.key === 'Enter' && current) openOrder(current);
+  else if (event.key.toLowerCase() === 'c' && current && directURLOf(current)) {
+    command('copy', undefined, directURLOf(current));
+    showNotice('Copied the event link.');
+  } else return;
+  event.preventDefault();
+});
 window.fleet.onOpenOrders(openOrders);
 $('#orders-close').addEventListener('click', () => setModal('#orders-sheet', false));
 $('#orders-refresh').addEventListener('click', () => loadOrders());
 $('#orders-table tbody').addEventListener('click', (event) => {
   const row = event.target.closest('tr[data-id]');
   if (!row) return;
-  // The whole row opens the order: pinned on the note over the tabs, the page put away.
-  pinnedOrder = orderState.orders.find((o) => String(o.id) === row.dataset.id) ?? pinnedOrder;
-  setModal('#orders-sheet', false);
-  renderOrderNote();
+  // The whole row opens the order: its event page, with the order pinned on the note until its × is pressed.
+  openOrder(orderState.orders.find((o) => String(o.id) === row.dataset.id));
 });
 /** The order's own event page when known: the portal's Ticketmaster link, or one Automatiq sent. */
 function directURLOf(order) {
@@ -2410,11 +2547,19 @@ function profileHolding(order) {
  */
 function openOrder(order) {
   if (!order?.event_name) return;
-  const holder = profileHolding(order);
-  if (!holder) return searchOrderEvent(order, true);
+  // The order stays pinned on the note over every tab, whichever tab it is worked in.
+  pinnedOrder = order;
+  startOrderClock(order);
   setModal('#orders-sheet', false);
-  setPanelOpen(true);
-  runEventSearch(orderEvent(order, true), holder);
+  const holder = profileHolding(order);
+  if (holder) {
+    setPanelOpen(true);
+    runEventSearch(orderEvent(order, true), holder);
+  } else {
+    // Nobody to sign in as: no question, it opens in the tab in front, with that tab's account.
+    command('navigate', undefined, directURLOf(order) ?? `https://www.ticketmaster.com/search?q=${encodeURIComponent(order.event_name)}`);
+  }
+  renderOrderNote();
 }
 
 const orderEvent = (order, direct) => ({
@@ -2514,7 +2659,9 @@ document.querySelector('#orders-sheet').addEventListener('click', async (event) 
 }, true);
 // When the main process bumps a status (e.g. the Search button or auto-open watcher), the Orders
 // panel updates even if it was already rendered.
-window.fleet.onOrderStatusChanged?.(({ id, status }) => {
+window.fleet.onOrderStatusChanged?.(({ id, status, times }) => {
+  if (times) orderTimes.set(String(id), times);
+  renderOrderNote();
   const o = orderState.orders.find((o) => String(o.id) === String(id));
   if (!o) return;
   o.localStatus = status;
@@ -2632,8 +2779,8 @@ $('#group-list').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') { event.preventDefault(); event.target.closest('li').querySelector('[data-action="save-name"]').click(); }
   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); groupDialog.renaming = null; renderGroupDialog(); }
 });
-$('#group-restart').addEventListener('click', () => {
-  if (confirm('Restart TabSolo to choose another group?\n\nAll tabs close. Accounts stay signed in and come back when you work in their group again.')) {
+$('#group-restart').addEventListener('click', async () => {
+  if (await ask({ title: 'Restart to choose another group?', text: 'All tabs close. Accounts stay signed in and come back when you work in their group again.', yes: 'Restart' })) {
     window.fleet.restartForGroup();
   }
 });
@@ -2857,7 +3004,7 @@ $('#profile-assign-all').addEventListener('click', async () => {
   closeBulkAssign();
 });
 $('#profile-delete-all').addEventListener('click', async () => {
-  if (!confirm(`Delete all ${profiles.length} saved profiles? This can't be undone.`)) return;
+  if (!(await ask({ title: `Delete all ${profiles.length} profiles?`, text: "Every saved profile and its logins are deleted. This can't be undone.", yes: 'Delete all', danger: true }))) return;
   await window.fleet.deleteProfiles(null);
 });
 // ---------- Profile editor ----------
@@ -2921,9 +3068,9 @@ function openEditor(profile = null) {
   editorDirty = false; // programmatic fills above don't count as edits
 }
 
-function closeEditor(force = false) {
+async function closeEditor(force = false) {
   // Don't silently throw away a long card/credential edit on a stray Esc or Cancel click.
-  if (!force && editorDirty && !window.confirm('Discard unsaved changes to this profile?')) return;
+  if (!force && editorDirty && !(await ask({ title: 'Discard your changes?', text: 'The changes you made to this profile are not saved yet.', yes: 'Discard', danger: true }))) return;
   editorDirty = false;
   editor.reset();
   editing = null;
@@ -3068,7 +3215,7 @@ editor.addEventListener('submit', async (event) => {
 });
 $('#editor-delete').addEventListener('click', async () => {
   const profile = profiles.find((p) => p.id === editing?.id);
-  if (!profile || !confirm(`Delete profile "${profile.profile}"? Its saved logins and site data are deleted too.`)) return;
+  if (!profile || !(await ask({ title: `Delete ${profile.profile}?`, text: 'Its saved logins and site data are deleted too. This cannot be undone.', yes: 'Delete', danger: true }))) return;
   await window.fleet.deleteProfiles([profile.id]);
   closeEditor(true);
   showNotice(`Deleted ${profile.profile}.`);

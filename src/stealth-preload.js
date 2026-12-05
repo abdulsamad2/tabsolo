@@ -22,6 +22,17 @@ try {
   });
 } catch (_) {}
 
+// Seat finder and price colours. webContents.executeJavaScriptInIsolatedWorld holds a script until the
+// page stops loading, and Ticketmaster's ad frames keep big pages loading for good, so main sends the
+// script here and it runs at once in the same hidden world (7302): the page can't see it.
+if (process.isMainFrame) {
+  ipcRenderer.on('fleet:seat-world', async (_event, id, code) => {
+    let value = null;
+    try { value = await webFrame.executeJavaScriptInIsolatedWorld(7302, [{ code }], true); } catch (_) {}
+    try { ipcRenderer.send('fleet:seat-world-done', id, value); } catch (_) { ipcRenderer.send('fleet:seat-world-done', id, null); }
+  });
+}
+
 // Encrypted-clipboard paste interceptor. Secrets copied in TabSolo land on the system clipboard as
 // `TF~<base64>` tokens; this handler sniffs paste events, swaps the token for the real plaintext
 // via a sync IPC round-trip to main, and lets Chromium insert the plaintext into the focused field.

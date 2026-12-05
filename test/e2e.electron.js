@@ -84,7 +84,8 @@ const SEAT_MAP = `<title>seats</title><svg width="300" height="100">
   <circle data-component="svg__seat" data-id="AAC" data-statuses="is-available" cx="20" cy="10" r="4"/>
   <circle data-component="svg__seat" data-id="SOLD" data-statuses="is-sold" cx="30" cy="10" r="4"/>
   <circle data-component="svg__seat" data-id="STD" data-statuses="is-available" cx="110" cy="10" r="4"/>
-</svg><button id="accept">Accept &amp; Continue</button><script>
+</svg><button id="accept">Accept &amp; Continue</button><iframe src="/never"></iframe><script>
+  // The iframe never loads, like Ticketmaster's ad frames: the page never stops loading and we must still colour it.
   // As on the real site: resale seats are only drawn once the resale notice is accepted.
   document.querySelector('#accept').onclick = () => {
     const seat = document.querySelector('circle').cloneNode();
@@ -112,6 +113,7 @@ function seatMapServer() {
     '-keyout', path.join(dir, 'key.pem'), '-out', path.join(dir, 'cert.pem')], { stdio: 'ignore' });
   return https.createServer({ key: fs.readFileSync(path.join(dir, 'key.pem')), cert: fs.readFileSync(path.join(dir, 'cert.pem')) }, (req, res) => {
     if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(SEAT_FACETS));
+    if (req.url === '/never') return; // left hanging on purpose
     if (req.url.includes('/availability')) return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from([1, 2, 3]));
     res.writeHead(200, { 'content-type': 'text/html' }).end(SEAT_MAP);
   });
@@ -133,6 +135,7 @@ const SYNC_ORDERS = Array.from({ length: 120 }, (_, i) => ({
   venue_name: 'Crypto.com Arena', occurs_at: '2026-12-01T19:30:00', order_date: '2026-10-20T08:15:00',
   section: '112', row: 'F', low_seat: '5', high_seat: '6', quantity: 2, unit_price: '120.5', total: '241.00',
   delivery: 'mobile', in_hand: '2026-11-30', error_reason: null, auto_fulfill: true,
+  last_seen_inventory_tags: i % 2 ? 'resale broker' : 'resale fan inventory',
 }));
 // The same server stands in for the scraper portal's order route (its key, not Sync's, guards it).
 const portalRequests = [];
@@ -492,17 +495,28 @@ app.whenReady().then(async () => {
     assert.deepEqual(textChestRequests[0], { number: '18045550100', auth: `Basic ${Buffer.from('tc-e2e-key:').toString('base64')}` });
 
     // Seat prices: available seats take our colour for their price, sold seats are left alone.
-    await openIn(loginTab, 'https://e2e.ticketmaster.com/event/1');
-    const seatColours = () => loginTab.executeJavaScript(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
+    // The page never stops loading (its iframe hangs), so read it without waiting for the load to end.
+    await run('navigate', 'https://e2e.ticketmaster.com/event/1');
+    await waitFor(() => loginTab.getURL() === 'https://e2e.ticketmaster.com/event/1', 'the seat map');
+    const seatPage = (code) => loginTab.mainFrame.executeJavaScript(code);
+    const seatColours = () => seatPage(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
     const green = ['#1a9850', 'rgb(26, 152, 80)'];
     const red = ['#d73027', 'rgb(215, 48, 39)'];
     assert.deepEqual(results.seats, { s_1: green, 's_2:102': red, AAB: green, AAC: green, SOLD: ['', 'rgb(0, 0, 0)'], STD: red });
-    results.seatLegend = await loginTab.executeJavaScript(`document.querySelector('#__ts-seat-prices').innerText`);
+    results.seatLegend = await seatPage(`document.querySelector('#__ts-seat-prices').innerText`);
     assert.match(results.seatLegend, /\$50[\s\S]*\$100[\s\S]*\$300/);
-    assert.deepEqual(await loginTab.executeJavaScript(`Object.keys(window).filter((key) => key.startsWith('__ts'))`), [], 'the page cannot see the price list');
+    // Once painted, the page goes quiet: the legend redrawing itself on every change kept it busy forever.
+    results.seatPageChanges = await seatPage(`new Promise((resolve) => {
+      let changes = 0;
+      const watch = new MutationObserver((records) => { changes += records.length; });
+      watch.observe(document.body, { childList: true, subtree: true, attributes: true });
+      setTimeout(() => { watch.disconnect(); resolve(changes); }, 1500);
+    })`);
+    assert.equal(results.seatPageChanges, 0, 'the seat-price page keeps changing by itself');
+    assert.deepEqual(await seatPage(`Object.keys(window).filter((key) => key.startsWith('__ts'))`), [], 'the page cannot see the price list');
     // Seats drawn later (resale, after its notice is accepted) are coloured too; a seat that sells loses its colour.
-    await loginTab.executeJavaScript(`document.querySelector('#accept').click(); document.querySelector('[data-id="AAC"]').dataset.statuses = 'is-sold'`);
+    await seatPage(`document.querySelector('#accept').click(); document.querySelector('[data-id="AAC"]').dataset.statuses = 'is-sold'`);
     results.seatsLater = await waitFor(async () => { const seen = await seatColours(); return seen.AAD?.[0] && !seen.AAC[0] && { AAD: seen.AAD, AAC: seen.AAC }; }, 'later seats coloured');
     assert.deepEqual(results.seatsLater, { AAD: green, AAC: ['', 'rgb(0, 0, 0)'] });
 
@@ -552,7 +566,20 @@ app.whenReady().then(async () => {
       version: app.getVersion(), state: 'Updates are only available in the installed app.',
       checkDisabled: true, notify: true, autoDownload: true,
     });
+    // The test window is hidden, which freezes CSS animations at their first frame; skip them for the captures.
+    await ui(`document.head.append(Object.assign(document.createElement('style'), { textContent: '*{animation:none!important}' }))`);
+    // A menu of its sections down the side.
+    assert.deepEqual(await waitFor(() => ui(`[...document.querySelectorAll('#settings-nav button')].map((b) => b.textContent)`).then((v) => v.length && v), 'the Settings menu'),
+      ['Updates', 'Browsing', 'SMS codes', 'Orders', 'Automatiq Sync', 'Order portal', 'Appearance', 'Privacy']);
+    await new Promise((resolve) => setTimeout(resolve, 400)); // let it draw before the picture
     fs.writeFileSync(path.join(outDir, 'settings.png'), (await win.webContents.capturePage()).toPNG());
+    // TabSolo asks its own questions, over any dialog, and Cancel is a no.
+    await ui(`window.asked = ask({ title: 'Delete Alpha?', text: 'This cannot be undone.', yes: 'Delete', danger: true }).then((v) => { window.answer = v; }); 0`);
+    assert.equal(await ui(`(() => { const r = document.querySelector('.confirm-card').getBoundingClientRect(); return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2).closest('.confirm-card') !== null; })()`), true, 'the question sits over Settings');
+    await new Promise((resolve) => setTimeout(resolve, 400)); // let it draw before the picture
+    fs.writeFileSync(path.join(outDir, 'ask.png'), (await win.webContents.capturePage()).toPNG());
+    await ui(`document.querySelector('#confirm-order-cancel').click()`);
+    assert.deepEqual(await ui(`window.asked.then(() => [window.answer, document.querySelector('#confirm-order-sheet').hidden, document.querySelector('#settings-sheet').hidden])`), [false, true, false]);
 
     // Toggling a setting persists it.
     await ui(`document.querySelector('#setting-autodownload').click()`);
@@ -565,8 +592,6 @@ app.whenReady().then(async () => {
     win.webContents.send('update-status', downloaded);
     await waitFor(() => ui(`!document.querySelector('#settings-install').hidden && !document.querySelector('#update-banner').hidden`), 'update ready shown');
     assert.match(await ui(`document.querySelector('#update-text').textContent`), /9\.9\.9 is ready/);
-    // The test window is hidden, which freezes CSS animations at their first frame; skip them for the capture.
-    await ui(`document.head.append(Object.assign(document.createElement('style'), { textContent: '*{animation:none!important}' }))`);
     fs.writeFileSync(path.join(outDir, 'settings-update-ready.png'), (await win.webContents.capturePage()).toPNG());
 
     // Notifications off: no banner, Settings still shows the update.
@@ -634,47 +659,37 @@ app.whenReady().then(async () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     fs.writeFileSync(path.join(outDir, 'orders.png'), (await win.webContents.capturePage()).toPNG());
 
-    // The whole row opens an order: it is pinned on the note over the tabs, and the page goes away.
+    // The whole row opens an order. One none of our profiles holds tickets to opens in the tab in front,
+    // with no profile question, and stays pinned on the note over the tabs.
     const tabsBefore = await ui(`document.querySelectorAll('.tab').length`);
     const addressBefore = await ui(`document.querySelector('#address').value`);
-    await ui(`document.querySelectorAll('#orders-table tbody tr')[2].click()`);
-    await waitFor(() => ui(`document.querySelector('#orders-sheet').hidden && !orderSection.hidden && orderSection.querySelector('#order-title').textContent === 'Order #700000001'`), 'the order pinned on the note');
+    assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody .holder-tag')].map((t) => t.closest('tr').dataset.id + ' ' + t.textContent)`), ['9001 as Bravo'], 'the profile an order opens as shows by its event');
+    await ui(`document.querySelector('#orders-table tbody tr[data-id="99998"] .event').click()`);
+    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/2'`), 'the event page in the tab in front');
+    assert.equal(await ui(`document.querySelector('#picker-search-context').hidden`), true, 'no profile question');
+    assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore);
+    await waitFor(() => ui(`document.querySelector('#orders-sheet').hidden && !orderSection.hidden && orderSection.querySelector('.note-summary').textContent.startsWith('Hamilton')`), 'the order pinned on the note');
     await waitFor(() => ui(`[...orderSection.querySelectorAll('.pd-actions button')].map((b) => b.textContent).join()`).then((v) => v === 'Open event,⧉ Link,Confirm,↻'), 'Open event and the link on the note');
     assert.equal(await ui(`orderSection.querySelector('#order-unpin').hidden`), false);
-    // Open event opens it in the tab in front, not a new one.
+    // Opening the order starts its clock.
+    await waitFor(() => ui(`orderSection.querySelector('.order-clock')?.textContent.startsWith('⏱')`), 'the order clock running on the note');
+    // It stays, page to page, until its × is pressed.
+    await run('navigate', addressBefore);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(await ui(`orderSection.querySelector('.note-summary').textContent.startsWith('Hamilton')`), true, 'the opened order stays pinned');
+    // Open event goes back to it in the tab in front, not a new one.
     await ui(`orderSection.querySelector('[data-action="open-event"]').click()`);
-    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/1'`), 'the event in the tab in front');
+    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/2'`), 'the event again in the tab in front');
     assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore);
-    // It stays until its × is pressed.
     await ui(`orderSection.querySelector('#order-unpin').click()`);
     await waitFor(() => ui(`orderSection.hidden`), 'the pinned order closed');
     await run('navigate', addressBefore);
     await waitFor(() => ui(`document.querySelector('#address').value === ${JSON.stringify(addressBefore)}`), 'back where it was');
-    // Open: an order whose tickets no profile of ours holds asks for a profile, like Search.
-    await ui(`document.querySelector('#orders-open').click()`);
-    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders again');
-    assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody [data-open]')].map((b) => b.textContent)`), ['Open', 'Open', 'Open as Bravo', 'Open', 'Open']);
-    await ui(`document.querySelector('#orders-table tbody [data-open="99999"]').click()`);
-    await waitFor(() => ui(`!document.querySelector('#picker-search-context').hidden`), 'profile asked for an order nobody holds');
-    await ui(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-    await waitFor(() => ui(`document.querySelector('#profile-picker-menu').hidden`), 'picker closed again');
-    // Open asks the same question for an order whose event page is known, and the question stays open: the
-    // click that opened it is not a click outside the picker. The picked profile's tab then opens on the event page.
-    await ui(`document.querySelector('#orders-open').click()`);
-    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders for the details');
-    await ui(`document.querySelector('#orders-table tbody [data-open="99998"]').click()`);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.equal(await ui(`!document.querySelector('#profile-picker-menu').hidden && !document.querySelector('#picker-search-context').hidden`), true, 'the profile question stays open');
-    await ui(`document.querySelector('#profile-results li[data-id]').click()`);
-    await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/2'`), 'the event page in the picked profile\'s tab');
-    assert.equal(await ui(`document.querySelectorAll('.tab').length`), tabsBefore + 1);
-    await run('closeTab');
-    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBefore}`), 'that event tab closed');
     // Bravo holds tickets in this order's section (says the portal): one click opens the event page the
     // portal knows, signed in as Bravo, with no profile question.
     await ui(`document.querySelector('#orders-open').click()`);
     await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders once more');
-    await ui(`document.querySelector('#orders-table tbody [data-open="9001"]').click()`);
+    await ui(`document.querySelector('#orders-table tbody tr[data-id="9001"] .event').click()`);
     await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBefore + 1}`), 'event tab opened');
     assert.equal(await ui(`document.querySelector('#picker-search-context').hidden`), true, 'no profile question when we hold the tickets');
     // The per-tab hover tooltip was removed; the selected tab's profile now shows in the picker label
@@ -691,7 +706,9 @@ app.whenReady().then(async () => {
       const section = orderSection;
       if (section.hidden) return null;
       return {
-        title: section.querySelector('#order-title').textContent,
+        title: section.querySelector('.note-summary').textContent,
+        kind: section.querySelector('#order-title .kind-badge')?.textContent ?? null,
+        seats: [...section.querySelectorAll('.seat-chip')].map((chip) => chip.textContent),
         status: section.querySelector('.status-pill').textContent,
         issue: section.querySelector('.order-issue')?.textContent ?? null,
         rows: Object.fromEntries([...section.querySelectorAll('.pd-row')].map((row) => [row.querySelector('.pd-label').textContent, row.querySelector('.pd-value').value])),
@@ -700,8 +717,7 @@ app.whenReady().then(async () => {
     results.orderPanel = await waitFor(async () => { const shown = await orderPanel(); return shown?.rows['4 tix'] && shown; }, 'the order in the side panel');
     // The note is a window of its own over the page, so the order takes no room from the profile in
     // the side panel. It is as tall as what it shows and folds down to its title.
-    const note = BrowserWindow.getAllWindows().find((w) => w !== win);
-    assert.ok(note?.isVisible() && note.getParentWindow() === win, 'the order note floats over the window');
+    const note = await waitFor(() => BrowserWindow.getAllWindows().find((w) => w !== win && w.getParentWindow() === win && w.isVisible()), 'the order note floats over the window');
     assert.equal(await ui(`orderSection.ownerDocument !== document && !document.querySelector('#order-section')`), true, 'the order is on the note, not in the side panel');
     // As tall as what it shows, or 80% of the window when that is shorter: the note then scrolls inside.
     const [, noteOpen] = note.getContentSize();
@@ -717,17 +733,16 @@ app.whenReady().then(async () => {
     await ui(`document.querySelector('#settings-close').click()`);
     await waitFor(() => note.isVisible(), 'the note back over the page');
     fs.writeFileSync(path.join(outDir, 'order-note.png'), (await note.webContents.capturePage()).toPNG());
-    const { When: orderWhen, ...orderRows } = results.orderPanel.rows;
-    assert.match(orderWhen, /2026/);
-    assert.deepEqual({ ...results.orderPanel, rows: orderRows }, {
-      title: 'Order #700000001', status: 'Invoiced', issue: 'Flagged: Seats split across rows',
+    assert.deepEqual(results.orderPanel, {
+      title: 'Lakers vs Celtics · Sec 112 · Row F', kind: 'Broker', seats: ['Sec112', 'RowF', 'Seats5, 6', 'Qty2'],
+      status: 'Invoiced', issue: 'Flagged: Seats split across rows. Clear the flag in the portal to confirm.',
       rows: {
-        Event: 'Lakers vs Celtics', Venue: 'Crypto.com Arena', Section: '112', Row: 'F', Seats: '5, 6', Qty: '2',
-        'Event link': 'https://e2e.ticketmaster.com/event/1', 'Order #': '700000001', 'Send to': 'buyer@example.com',
+        'Order #': '700000001', 'Send to': 'buyer@example.com',
         '6 tix': 'stranger@example.com', '4 tix': 'bob@example.com',
       },
     });
-    assert.deepEqual(portalRequests.at(-1), { ids: '9001', key: 'portal-e2e-key' });
+    // The order on the note was looked up in the portal (lists ask for the page of orders alongside).
+    assert.ok(portalRequests.some((r) => r.ids.split(',').includes('9001') && r.key === 'portal-e2e-key'), JSON.stringify(portalRequests.slice(-3)));
     fs.writeFileSync(path.join(outDir, 'order-panel.png'), (await win.webContents.capturePage()).toPNG());
     assert.equal(await ui(`orderSection.querySelector('[data-action="confirm-order"]').disabled`), true, 'a flagged order cannot be confirmed from the note either');
     // It keeps itself current: a status change in Automatiq shows up by itself.
@@ -739,30 +754,41 @@ app.whenReady().then(async () => {
     await waitFor(() => ui(`document.querySelector('#address').value.endsWith('/login')`), 'the order tab elsewhere');
     await ui(`orderSection.querySelector('[data-action="open-event"]').click()`);
     await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/1'`), 'the event page from the portal');
-    assert.equal((await orderPanel()).title, 'Order #700000001', 'the order stays with the tab as it moves on');
+    assert.match((await orderPanel()).title, /^Lakers vs Celtics/, 'the order stays with the tab as it moves on');
 
     await run('closeTab');
+    // Opened from the Orders page, the order is pinned: it stays on the note over the other tabs until its × is pressed.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(note.isVisible(), 'the pinned order outlives its tab');
+    await ui(`orderSection.querySelector('#order-unpin').click()`);
     await waitFor(() => !note.isVisible(), 'a tab without an order has no note');
 
     // Confirm, as in the portal: it asks first, tells Automatiq, and the confirmed order leaves the list.
     await ui(`document.querySelector('#orders-open').click()`);
     await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders before confirming');
-    await ui(`window.confirmAsked = []; window.confirm = (text) => { window.confirmAsked.push(text); return window.confirmAsked.length > 1; }; 0`);
     const clickConfirm = () => ui(`document.querySelector('#orders-table tbody [data-confirm="9002"]').click()`);
-    // One click, or a double-click, only arms the button.
+    const confirmSheet = () => ui(`[document.querySelector('#confirm-order-sheet').hidden, document.querySelector('#confirm-order-yes').disabled]`);
+    // One click asks in a window of its own; a double-click can't also say yes.
     await clickConfirm();
     await clickConfirm();
-    assert.deepEqual(await ui(`[document.querySelector('#orders-table tbody [data-confirm="9002"]').textContent, window.confirmAsked.length]`), ['Click again', 0]);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    await clickConfirm();
+    assert.deepEqual(await confirmSheet(), [false, true]);
+    assert.equal(await ui(`document.querySelector('#confirm-order-title').textContent`), 'Confirm order #700000002?');
+    assert.match(await ui(`document.querySelector('#confirm-order-facts').textContent + ' ' + document.querySelector('#confirm-order-text').textContent`), /Taylor Swift[\s\S]*Sec 112 · Row F · Seats 5–6[\s\S]*cannot be undone here/);
+    assert.equal(await ui(`document.activeElement.id`), 'confirm-order-cancel', 'Cancel is the safe default');
+    await new Promise((resolve) => setTimeout(resolve, 300)); // let it draw before the picture
+    fs.writeFileSync(path.join(outDir, 'confirm-order.png'), (await win.webContents.capturePage()).toPNG());
+    await ui(`document.querySelector('#confirm-order-yes').click()`);
+    assert.equal((await confirmSheet())[0], false, 'Confirm order does nothing while it is still off');
+    await ui(`document.querySelector('#confirm-order-cancel').click()`);
     await new Promise((resolve) => setTimeout(resolve, 500));
-    assert.equal(SYNC_ORDERS.find((o) => o.id === 9002).status, 'invoiced', 'answering No confirms nothing');
+    assert.equal(await ui(`document.querySelector('#confirm-order-sheet').hidden`), true);
+    assert.equal(SYNC_ORDERS.find((o) => o.id === 9002).status, 'invoiced', 'Cancel confirms nothing');
     await clickConfirm();
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    await clickConfirm();
+    await waitFor(async () => (await confirmSheet()).join() === 'false,false', 'Confirm order on');
+    await ui(`document.querySelector('#confirm-order-yes').click()`);
     await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 4`), 'the confirmed order leaves the list');
     assert.equal(SYNC_ORDERS.find((o) => o.id === 9002).status, 'confirmed');
-    assert.match(await ui('window.confirmAsked[1]'), /^Confirm order #700000002\?[\s\S]*Sec 112 · Row F · Qty 2[\s\S]*cannot be undone here/);
+    await waitFor(() => ui(`orderTimes.get('9002')?.doneAt > 0`), 'a confirmed order is done: its clock stops');
     assert.deepEqual(syncRequests.filter((r) => r.path.endsWith('/confirm')).map((r) => [r.path, r.company, r.token]), [['/sync/api/orders/9002/confirm', '4242', 'sync-test-token']]);
     await ui(`document.querySelector('#orders-close').click()`);
     await waitFor(() => pageViews().some((v) => v.getVisible()), 'page visible after orders');
@@ -795,6 +821,9 @@ app.whenReady().then(async () => {
       return [document.querySelector('#orders-table tbody tr .event strong').textContent, tab.getAttribute('aria-selected'), tab.classList.contains('attention'),
         top > 0 && Math.abs(top - document.querySelector('#tab-strip').getBoundingClientRect().bottom) < 1];
     })()`), ['Coldplay', 'true', false, true]);
+    // By keyboard: ↓ twice lands on the second order.
+    await ui(`for (const key of ['ArrowDown', 'ArrowDown']) document.dispatchEvent(new KeyboardEvent('keydown', { key }))`);
+    assert.equal(await ui(`document.querySelector('#orders-table tbody tr.kb-focus .event strong').textContent`), await ui(`document.querySelectorAll('#orders-table tbody tr')[1].querySelector('.event strong').textContent`));
     await new Promise((resolve) => setTimeout(resolve, 300)); // let the page paint before its picture
     fs.writeFileSync(path.join(outDir, 'orders-page.png'), (await win.webContents.capturePage()).toPNG());
     // Opening the page does not silence it: only Acknowledge does.

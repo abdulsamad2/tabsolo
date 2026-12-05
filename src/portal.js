@@ -66,6 +66,7 @@ function addPortalFacts(order, known) {
   if (/^https:\/\//i.test(known.ticketmasterUrl ?? '')) fill('event_url', known.ticketmasterUrl);
   for (const key of ['customer_name', 'customer_email', 'customer_phone', 'transfer_to_email', 'low_seat', 'high_seat', 'public_notes', 'last_seen_internal_notes']) fill(key, known[key]);
   fill('in_hand', known.in_hand_date);
+  fill('last_seen_inventory_tags', known.inventory_tags);
   if (known.hasIssue) order.issue_note = known.issueNote || 'Flagged in the portal';
   if (Array.isArray(known.accounts)) order.accounts = known.accounts;
   return order;

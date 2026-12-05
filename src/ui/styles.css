@@ -244,7 +244,6 @@ label > input, label > select, label > textarea { color: var(--text); font-size:
 #order-ack button { padding: 4px 12px; border-radius: 6px; border: 1px solid #fff; background: transparent; color: #fff; font-weight: 600; cursor: pointer; }
 #order-ack button.primary { background: #fff; color: var(--burn); }
 @keyframes ack-pulse { 50% { background: color-mix(in srgb, var(--burn) 75%, #000); } }
-button.armed { background: var(--burn) !important; border-color: var(--burn) !important; color: #fff !important; }
 #orders-live { font-size: 12px; color: var(--success); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #orders-live.error { color: var(--error-text); }
 #tab-strip.on-orders .tab[aria-selected="true"] { background: transparent; }
@@ -976,13 +975,36 @@ button.danger:hover:not(:disabled) { background: var(--error-bg); border-color: 
    by its title and folds down to it. (It stays at the top of the side panel only if that window can't open.) */
 .note-head { display: flex; align-items: center; gap: 6px; }
 .note-head strong { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#order-rows { display: grid; gap: 4px; }
+#order-rows { display: grid; gap: 6px; }
 body.order-note { overflow: hidden; background: var(--surface); }
 body.order-note #order-section { display: flex; flex-direction: column; height: 100%; }
 body.order-note .note-head {
-  flex: none; padding: 5px 6px 5px 12px; -webkit-app-region: drag; user-select: none;
-  background: color-mix(in srgb, var(--warning) 30%, var(--surface)); border-bottom: 1px solid var(--border);
+  flex: none; padding: 6px 6px 6px 10px; -webkit-app-region: drag; user-select: none;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--brand) 22%, var(--surface)), var(--surface));
+  border-bottom: 1px solid var(--border);
 }
+body.order-note { border-radius: 10px; }
+#order-title { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.note-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.status-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--subtle); }
+.status-dot.s-invoiced { background: #f59f00; }
+.status-dot.s-problem, .status-dot.s-delivery_problem { background: var(--burn); }
+.status-dot.s-confirmed, .status-dot.s-delivered { background: var(--success); }
+.kind-badge { flex: none; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.02em; }
+.kind-badge.k-fan { background: color-mix(in srgb, #16a34a 16%, transparent); color: color-mix(in srgb, #16a34a 70%, var(--text)); }
+.kind-badge.k-broker { background: color-mix(in srgb, #7c3aed 16%, transparent); color: color-mix(in srgb, #7c3aed 70%, var(--text)); }
+.kind-badge.k-standard { background: color-mix(in srgb, #2563eb 14%, transparent); color: color-mix(in srgb, #2563eb 70%, var(--text)); }
+.note-event { display: grid; gap: 2px; }
+.note-event strong { font-size: 14px; line-height: 1.3; }
+.note-event span { font-size: 11.5px; color: var(--muted); }
+.seat-chips { display: grid; grid-template-columns: repeat(auto-fit, minmax(52px, 1fr)); gap: 6px; margin: 4px 0; }
+.seat-chip {
+  display: grid; gap: 1px; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-2); cursor: copy; text-align: center;
+}
+.seat-chip:hover { border-color: var(--brand); }
+.seat-chip small { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.seat-chip b { font-size: 15px; font-variant-numeric: tabular-nums; }
 body.order-note .note-head button { -webkit-app-region: no-drag; }
 /* Never taller than what it holds, so the window can be fitted to it. */
 body.order-note #order-rows { flex: 0 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px 12px; }
@@ -1018,21 +1040,38 @@ body.order-note #order-rows { flex: 0 1 auto; min-height: 0; overflow-y: auto; p
 /* ---------- Settings ---------- */
 
 .settings-card {
-  width: min(520px, calc(100% - 48px));
-  max-height: 85vh; overflow-y: auto;
-  background: var(--surface);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg);
-  padding: 20px 24px 8px;
+  width: min(780px, calc(100% - 48px)); height: min(640px, 85vh);
+  display: grid; grid-template-rows: auto minmax(0, 1fr);
+  background: var(--surface); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); overflow: hidden;
 }
-.settings-card header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.settings-card header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px 14px 22px; border-bottom: 1px solid var(--border); }
 .settings-card h2 { margin: 0; font-size: 16px; font-weight: 600; }
-.settings-group { display: grid; gap: 12px; padding: 14px 0 18px; border-top: 1px solid var(--border); }
+/* A menu of sections down the side, the options scrolling beside it. */
+.settings-layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); min-height: 0; }
+.settings-nav { display: flex; flex-direction: column; gap: 2px; padding: 12px 10px; border-right: 1px solid var(--border); background: var(--bg); overflow-y: auto; }
+.settings-nav button { justify-content: flex-start; text-align: left; padding: 7px 12px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 500; }
+.settings-nav button:hover:not(:disabled) { background: var(--surface-2); color: var(--text); border: 0; }
+.settings-nav button.active { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.settings-body { overflow-y: auto; padding: 4px 24px 24px; scroll-padding-top: 8px; }
+.settings-group { display: grid; gap: 10px; padding: 18px 0 20px; border-top: 1px solid var(--border); }
 .settings-group:first-of-type { border-top: 0; }
-.settings-group h3 { margin: 0; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.settings-group .hint { margin: 0; color: var(--muted); font-size: 12px; }
-.settings-group label.check span { display: grid; gap: 1px; }
-.settings-group label.check small { font-size: 11.5px; }
+.settings-group h3 { margin: 0 0 2px; font-size: 15px; font-weight: 600; color: var(--text); }
+.settings-group .hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.settings-group > p { margin: 0; }
+/* Each on/off option is a row: what it does on the left, a switch on the right. */
+.settings-group label.check { flex-direction: row-reverse; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.settings-group label.check span { display: grid; gap: 3px; font-weight: 500; }
+.settings-group label.check small { font-size: 12px; font-weight: 400; color: var(--muted); line-height: 1.4; }
+.settings-group label.check input[type="checkbox"] {
+  appearance: none; flex: 0 0 auto; position: relative; width: 36px; height: 20px; margin: 0;
+  border-radius: 999px; background: var(--border-strong); cursor: pointer; transition: background-color 150ms ease;
+}
+.settings-group label.check input[type="checkbox"]::before {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); transition: transform 150ms ease;
+}
+.settings-group label.check input[type="checkbox"]:checked { background: var(--success); }
+.settings-group label.check input[type="checkbox"]:checked::before { transform: translateX(16px); }
 .update-row {
   display: flex; align-items: center; gap: 14px;
   padding: 12px 14px; background: var(--surface-2); border-radius: var(--radius);
@@ -1058,26 +1097,27 @@ body.order-note #order-rows { flex: 0 1 auto; min-height: 0; overflow-y: auto; p
 .orders-card {
   width: 100%; height: 100%;
   background: var(--surface);
-  display: grid; grid-template-rows: auto auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); overflow: hidden;
+  display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); overflow: hidden;
 }
-.orders-head { display: flex; align-items: center; gap: 12px; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); position: relative; }
+.orders-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); position: relative; }
 .orders-loadbar {
   position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
   background: linear-gradient(90deg, transparent, var(--accent), transparent);
   background-size: 40% 100%; background-repeat: no-repeat;
   animation: tabload 1.2s linear infinite; pointer-events: none;
 }
-.orders-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.orders-head h2 { margin: 0; font-size: 15px; font-weight: 600; cursor: default; }
+#orders-refresh { width: 30px; height: 30px; padding: 0; font-size: 15px; }
 .orders-head .spacer { flex: 1; }
 
-.orders-filter { display: flex; gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--surface); }
+/* The filters are one segmented control in the header, like the tabs of a page. */
+.orders-filter { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-2); }
 .order-filter {
-  padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg);
-  color: var(--muted); font-size: 11.5px; font-weight: 500; cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+  padding: 4px 12px; border-radius: 6px; border: 0; background: transparent;
+  color: var(--muted); font-size: 12px; font-weight: 500; cursor: pointer;
 }
-.order-filter:hover { color: var(--text); }
-.order-filter.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.order-filter:hover:not(.active) { color: var(--text); background: transparent; }
+.order-filter.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
 /* The status dot gets its own column so the Ordered cell's stack keeps its two-line layout. */
 #orders-table th.dot-col, #orders-table td.order-dot-cell { width: 20px; padding: 8px 4px 8px 12px; }
 .order-dot {
@@ -1133,8 +1173,8 @@ tr.order-handled { opacity: 0.55; }
   text-transform: uppercase; letter-spacing: 0.04em;
   padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap;
 }
-#orders-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; font-size: 12.5px; }
-#orders-table th { padding: 8px 10px; font-size: 11px; }
+#orders-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 12.5px; }
+#orders-table th { padding: 8px 12px; font-size: 10.5px; }
 tr.order-handled td { padding-top: 6px; padding-bottom: 6px; }
 #orders-table td.num, #orders-table td:last-child { white-space: nowrap; }
 #orders-table td.event { min-width: 160px; }
@@ -1280,3 +1320,35 @@ button.danger-solid:hover:not(:disabled) { background: #c92a2a; border-color: #c
 .group-locked button { justify-self: end; }
 
 .pd-warning { color: var(--error-text); }
+
+/* Confirm can't be taken back, so it is outlined: Open is the button the eye lands on. */
+button.confirm-btn { background: color-mix(in srgb, var(--success) 10%, transparent); border: 1px solid color-mix(in srgb, var(--success) 45%, transparent); color: var(--success); font-weight: 600; }
+button.confirm-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--success) 18%, transparent); border-color: var(--success); }
+button.confirm-btn:disabled { background: transparent; color: var(--muted, #999); border: 1px dashed var(--border-strong); }
+#orders-table td.order-actions { text-align: right; }
+#orders-table td.order-actions > button { height: 30px; margin-left: 4px; padding: 0 12px; border-radius: 8px; font-size: 12px; }
+#orders-table td.order-actions > button.confirm-btn { min-width: 84px; }
+#orders-table td.order-actions > .order-handled-btn { border-color: transparent; background: transparent; }
+#orders-table td.order-actions > .order-handled-btn:hover { background: var(--surface-2); color: var(--text); }
+#orders-table td.event .holder-tag { display: inline-block; margin-top: 3px; padding: 0 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; color: var(--brand); background: color-mix(in srgb, var(--brand) 12%, transparent); }
+/* Confirm order: its own window, the facts first, Cancel the safe default. */
+/* The yes/no window sits over every other window, a dialog included. */
+#confirm-order-sheet { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: rgba(0, 0, 0, 0.4); animation: fade-in 150ms ease-out; }
+button.confirm-yes.danger-yes { background: var(--error-text); border-color: var(--error-text); }
+button.confirm-yes.danger-yes:hover:not(:disabled) { background: color-mix(in srgb, var(--error-text) 85%, #000); }
+.confirm-card { width: min(420px, calc(100% - 48px)); padding: 20px 22px 16px; border-radius: 14px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3); }
+.confirm-card h2 { margin: 0 0 14px; font-size: 16px; font-weight: 600; }
+.confirm-facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0 0 14px; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); font-size: 13px; }
+.confirm-facts dt { color: var(--muted); }
+.confirm-facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.confirm-card p { margin: 0 0 16px; font-size: 12.5px; color: var(--muted); }
+.confirm-card footer { display: flex; justify-content: flex-end; gap: 8px; }
+.confirm-card footer button { height: 34px; padding: 0 16px; border-radius: 8px; }
+button.confirm-yes { background: var(--success); border-color: var(--success); color: #fff; font-weight: 600; }
+button.confirm-yes:hover:not(:disabled) { background: color-mix(in srgb, var(--success) 85%, #000); border-color: transparent; }
+#orders-table tbody tr.kb-focus { box-shadow: inset 3px 0 0 var(--accent); background: var(--surface-2); }
+#order-rows .pd-value { text-overflow: ellipsis; }
+.order-clock { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--accent); white-space: nowrap; }
+.order-clock[data-done] { color: var(--muted, #888); }
+.seat-status { margin: 6px 0 0; font-size: 12px; line-height: 1.35; display: flex; gap: 6px; align-items: baseline; }
+.seat-status::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone, #8e8e93); }

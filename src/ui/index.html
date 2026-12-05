@@ -448,6 +448,9 @@
         <h2 id="settings-title">Settings</h2>
         <button id="settings-close" class="icon" aria-label="Close">×</button>
       </header>
+      <div class="settings-layout">
+      <nav id="settings-nav" class="settings-nav" aria-label="Settings sections"></nav>
+      <div id="settings-body" class="settings-body">
 
       <section class="settings-group">
         <h3>Updates</h3>
@@ -463,8 +466,8 @@
             <button id="settings-check">Check for updates</button>
           </div>
         </div>
-        <label class="check"><input id="setting-notify" type="checkbox"><span>Notify me when an update is available<small class="hint">Shows a banner and a system notification.</small></span></label>
-        <label class="check"><input id="setting-autodownload" type="checkbox"><span>Download updates automatically<small class="hint">Installed the next time TabSolo restarts.</small></span></label>
+        <label class="check"><input id="setting-notify" type="checkbox"><span>Tell me when an update is out<small class="hint">Shows a banner and a notification.</small></span></label>
+        <label class="check"><input id="setting-autodownload" type="checkbox"><span>Download updates by themselves<small class="hint">They install the next time you restart TabSolo.</small></span></label>
         <p id="update-checked" class="hint"></p>
       </section>
 
@@ -484,18 +487,14 @@
 
       <section class="settings-group">
         <h3>Browsing</h3>
-        <label class="check"><input id="setting-match-tz" type="checkbox"><span>Set the clock to the proxies' timezone<small class="hint">Each tab's pages use that tab's proxy timezone, not this computer's clock. A Los Angeles proxy shows Pacific time even when the computer is set to New York, Seoul, or anywhere else, and a tab on another proxy keeps its own time. This computer's clock is not changed.</small></span></label>
-        <label class="check"><input id="setting-human-input" type="checkbox"><span>Click and fill like a person<small class="hint">Autofill and the sign-in shortcuts click into each field with the mouse and put its value in the way a paste does, and work through selected tabs one at a time, so sites don't see a script. Turn off for instant fill on every tab at once: faster, but far easier for a site to flag.</small></span></label>
-        <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">On a Ticketmaster seat map, available seats and their sections are coloured from cheapest (green) to most expensive (red), with a legend of the price ranges. Applies to pages opened after you change it.</small></span></label>
-        <label class="check orders-feature" hidden><input id="setting-auto-open-orders" type="checkbox"><span>Auto-open new invoiced orders<small class="hint">Polls Automatiq every two minutes. For each new invoiced order a tab opens on the Ticketmaster search for its event. When the tab reaches a Ticketmaster event page an overlay highlights the matching Section · Row · Seats from the order; press <kbd>⌘ Enter</kbd> (or <kbd>Ctrl Enter</kbd>) to click the match. Final purchase is still manual.</small></span></label>
-        <label class="check orders-feature" hidden><input id="setting-orders-page" type="checkbox"><span>Keep an Orders page<small class="hint">Adds an Orders tab that is always there, before your other tabs. It asks Automatiq every 10 seconds, so a new sale shows up by itself.</small></span></label>
-        <label class="check orders-feature" hidden><input id="setting-order-alarm" type="checkbox"><span>Sound an alarm for a new order<small class="hint">A loud alarm and a notification when a new order arrives. It rings every 10 seconds until someone presses Acknowledge on the red bar under the toolbar. Needs the Orders page above.</small></span></label>
-        <p class="orders-feature" hidden><button id="order-alarm-test" type="button">Test the alarm</button></p>
+        <label class="check"><input id="setting-match-tz" type="checkbox"><span>Match each tab's clock to its proxy<small class="hint">Sites see the local time where the tab's proxy is. Your computer's clock is not changed.</small></span></label>
+        <label class="check"><input id="setting-human-input" type="checkbox"><span>Fill forms like a person (safer)<small class="hint">Clicks and types into each field, one tab at a time, so sites don't see a bot. Off: instant fill on every tab, but easier to get flagged.</small></span></label>
+        <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">Cheapest seats green, dearest red, with a price key. Works on pages you open after changing it.</small></span></label>
       </section>
 
       <section class="settings-group">
         <h3>SMS codes</h3>
-        <p class="hint">One TextChest API key for all accounts. Each account then only needs its <strong>SMS Number</strong>, typed in or from the "SMS Number" column of your CSV or Google Sheet. When a page asks for a one-time code, it is fetched and filled in. The key is stored encrypted; a key saved on an account itself is used first.</p>
+        <p class="hint">Paste your TextChest key once. After that each account only needs its <strong>SMS Number</strong>, and one-time codes are filled in for you. The key is stored encrypted.</p>
         <form id="textchest-form" class="sync-form" autocomplete="off">
           <label>TextChest API key<input name="key" type="password" spellcheck="false"></label>
           <div class="inline">
@@ -507,8 +506,16 @@
       </section>
 
       <section class="settings-group orders-feature" hidden>
+        <h3>Orders</h3>
+        <label class="check"><input id="setting-orders-page" type="checkbox"><span>Show the Orders tab<small class="hint">A tab before your others that lists the orders to handle. It updates by itself every 10 seconds.</small></span></label>
+        <label class="check"><input id="setting-order-alarm" type="checkbox"><span>Ring an alarm for new orders<small class="hint">Rings until someone presses Acknowledge. Needs the Orders tab.</small></span></label>
+        <label class="check"><input id="setting-auto-open-orders" type="checkbox"><span>Open new orders by themselves<small class="hint">A new invoiced order opens its event page in a new tab, with its section and row marked. You still buy by hand.</small></span></label>
+        <p><button id="order-alarm-test" type="button">Test the alarm</button></p>
+      </section>
+
+      <section class="settings-group orders-feature" hidden>
         <h3>Automatiq Sync</h3>
-        <p class="hint">Find these in <strong>Sync → Settings</strong>. Used for the Orders screen; the token is stored encrypted.</p>
+        <p class="hint">Find these in <strong>Sync → Settings</strong>. Needed for the Orders tab. The token is stored encrypted.</p>
         <form id="sync-form" class="sync-form" autocomplete="off">
           <label>Company ID<input name="companyId" type="text" inputmode="numeric" spellcheck="false" placeholder="e.g. 3901"></label>
           <label>API token<input name="apiToken" type="password" spellcheck="false" placeholder="Paste your Sync API token"></label>
@@ -523,7 +530,7 @@
 
       <section class="settings-group orders-feature" hidden>
         <h3>Order portal</h3>
-        <p class="hint">Optional. Your scraper portal adds to each order the event's Ticketmaster page, issue flags and the accounts holding tickets. The key is the portal's <strong>EXTENSION_API_KEY</strong>; it is stored encrypted.</p>
+        <p class="hint">Optional. Adds each order\'s event page, problem flags and which account holds the tickets. The key is the portal\'s <strong>EXTENSION_API_KEY</strong>, stored encrypted.</p>
         <form id="portal-form" class="sync-form" autocomplete="off">
           <label>Portal address<input name="url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://portal.example.com or 203.0.113.5:3000"></label>
           <label>API key<input name="key" type="password" spellcheck="false"></label>
@@ -549,23 +556,25 @@
 
       <section class="settings-group">
         <h3>Privacy</h3>
-        <label class="check"><input id="setting-telemetry" type="checkbox"><span>Share usage and error data<small class="hint">Reports which features are used and when something errors, tied to your license (and so your account) — it helps with bug-fixing and support. Page content, logins, card details and proxies are never sent.</small></span></label>
+        <label class="check"><input id="setting-telemetry" type="checkbox"><span>Share usage and error reports<small class="hint">Which features are used and any errors, to help fix bugs. Never pages, logins, cards or proxies.</small></span></label>
       </section>
+      </div>
+      </div>
     </div>
   </div>
 
   <div id="orders-sheet" class="modal" role="dialog" aria-labelledby="orders-title" hidden>
     <div class="orders-card">
       <header class="orders-head">
-        <h2 id="orders-title">Orders to handle</h2>
-        <span class="hint">Invoiced and problem orders, newest first. Confirmed orders leave this list.</span>
-        <span id="orders-live" role="status"></span>
+        <h2 id="orders-title" title="Invoiced and problem orders, newest first. Confirmed orders leave this list. Click a row to open it.">Orders</h2>
+        <div id="orders-filter" class="orders-filter" role="tablist" aria-label="Show"></div>
         <span class="spacer"></span>
-        <button id="orders-refresh" title="Refresh">↻ Refresh</button>
+        <span id="orders-buytime" class="hint"></span>
+        <span id="orders-live" role="status"></span>
+        <button id="orders-refresh" class="ghost" title="Refresh now">↻</button>
         <button id="orders-close" class="icon" aria-label="Close">×</button>
         <div id="orders-loadbar" class="orders-loadbar" hidden></div>
       </header>
-      <div id="orders-filter" class="orders-filter"></div>
       <div class="orders-body">
         <div class="orders-table-wrap">
           <table id="orders-table">
@@ -582,6 +591,18 @@
         </div>
         <aside id="order-detail" hidden></aside>
       </div>
+    </div>
+  </div>
+
+  <div id="confirm-order-sheet" class="modal" role="alertdialog" aria-labelledby="confirm-order-title" aria-describedby="confirm-order-text" hidden>
+    <div class="confirm-card">
+      <h2 id="confirm-order-title">Confirm order?</h2>
+      <dl id="confirm-order-facts" class="confirm-facts"></dl>
+      <p id="confirm-order-text"></p>
+      <footer>
+        <button id="confirm-order-cancel" type="button">Cancel</button>
+        <button id="confirm-order-yes" type="button" class="confirm-yes">Confirm order</button>
+      </footer>
     </div>
   </div>
 

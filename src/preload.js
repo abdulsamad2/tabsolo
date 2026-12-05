@@ -77,6 +77,8 @@ contextBridge.exposeInMainWorld('fleet', {
   onAccountHealthChanged: (listener) => ipcRenderer.on('account-health-changed', (_event, info) => listener(info)),
   listOrders: (params) => ipcRenderer.invoke('orders:list', params),
   setOrderStatus: (id, status) => ipcRenderer.invoke('orders:set-status', { id, status }),
+  pinOrder: (order) => ipcRenderer.send('order:pin', order),
+  onSeatStatus: (listener) => ipcRenderer.on('seat-status', (_event, status) => listener(status)),
   onOrderStatusChanged: (listener) => ipcRenderer.on('order-status-changed', (_event, info) => listener(info)),
   onOpenOrders: (listener) => ipcRenderer.on('open-orders', () => listener()),
   onOrdersLive: (listener) => ipcRenderer.on('orders-live', (_event, result) => listener(result)),

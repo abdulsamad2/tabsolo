@@ -35,4 +35,5 @@ run('Google Sheets import', 'sheets.electron.js');
 run('Saved-card CVV matching', 'card-cvv.electron.js');
 run('Address autofill', 'address-autofill.electron.js');
 run('Tab load order', 'load-order.electron.js');
+run('Seat finder', 'seat-match.electron.js');
 process.stdout.write('\n✔ All Electron tests passed\n');

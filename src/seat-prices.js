@@ -116,28 +116,56 @@ function priceBands(values) {
 function pagePaintSeats(data) {
   const first = !globalThis.__tsSeatPrices;
   globalThis.__tsSeatPrices = data;
-  const colorOf = (price) => globalThis.__tsSeatPrices.bands.find((band) => price <= band.to)?.color;
-  const paint = () => {
-    const { seats, sections, sectionNames } = globalThis.__tsSeatPrices;
+  // One colour per price, looked up at once: walking the price list for each of thousands of seats
+  // on every pass kept big maps busy.
+  let colorsFor = null;
+  let colors = new Map();
+  const colorOf = (price) => {
+    const data = globalThis.__tsSeatPrices;
+    if (colorsFor !== data) { colorsFor = data; colors = new Map(data.bands.map((band) => [band.to, band.color])); }
+    return price === undefined ? undefined : colors.get(price) ?? data.bands.find((band) => price <= band.to)?.color;
+  };
+  // Ticketmaster renames things now and then, so a seat is any seat-like element carrying a seat id.
+  const SEAT = '[data-component="svg__seat"], [data-component*="seat" i]:not([data-component*="section" i]), circle[data-id]';
+  const SECTION = 'path[data-component="svg__section"]';
+  const paintSeat = (el) => {
+    const id = el.dataset.id || el.dataset.seatId || el.dataset.placeId || el.id;
     // Only seats the page itself shows as available: a sold seat keeps Ticketmaster's grey.
-    for (const el of document.querySelectorAll('circle[data-component="svg__seat"]')) {
-      const color = /is-available/.test(el.dataset.statuses) ? colorOf(seats[el.dataset.id || el.id]) : undefined;
-      if (el.dataset.tsPrice === (color ?? '')) continue;
-      el.dataset.tsPrice = color ?? '';
-      if (color) { el.style.setProperty('fill', color, 'important'); el.style.setProperty('stroke', '#222', 'important'); }
-      else { el.style.removeProperty('fill'); el.style.removeProperty('stroke'); }
-    }
-    for (const el of document.querySelectorAll('path[data-component="svg__section"]')) {
-      // Zoomed in, the page names a section "s_70:126" instead of "s_70".
-      const resale = sections[String(el.dataset.sectionId).split(':')[0]];
-      const standard = sectionNames[el.dataset.sectionName ?? String(el.dataset.sectionId).split(':')[1]];
-      const color = colorOf(resale && standard ? Math.min(resale, standard) : resale ?? standard);
-      if (el.dataset.tsPrice === (color ?? '')) continue;
-      el.dataset.tsPrice = color ?? '';
-      // A tint, so the seat dots drawn on top of a section still stand out.
-      if (color) { el.style.setProperty('fill', color, 'important'); el.style.setProperty('fill-opacity', '0.4', 'important'); }
-      else { el.style.removeProperty('fill'); el.style.removeProperty('fill-opacity'); }
-    }
+    const available = el.dataset.statuses === undefined || /available/i.test(el.dataset.statuses) && !/unavailable/i.test(el.dataset.statuses);
+    const color = available ? colorOf(globalThis.__tsSeatPrices.seats[id]) : undefined;
+    if (el.dataset.tsPrice === (color ?? '')) return color;
+    el.dataset.tsPrice = color ?? '';
+    if (color) { el.style.setProperty('fill', color, 'important'); el.style.setProperty('stroke', '#222', 'important'); }
+    else { el.style.removeProperty('fill'); el.style.removeProperty('stroke'); }
+    return color;
+  };
+  const paintSection = (el) => {
+    const { sections, sectionNames } = globalThis.__tsSeatPrices;
+    // Zoomed in, the page names a section "s_70:126" instead of "s_70".
+    const resale = sections[String(el.dataset.sectionId).split(':')[0]];
+    const standard = sectionNames[el.dataset.sectionName ?? String(el.dataset.sectionId).split(':')[1]];
+    const color = colorOf(resale && standard ? Math.min(resale, standard) : resale ?? standard);
+    if (el.dataset.tsPrice === (color ?? '')) return;
+    el.dataset.tsPrice = color ?? '';
+    // A tint, so the seat dots drawn on top of a section still stand out.
+    if (color) { el.style.setProperty('fill', color, 'important'); el.style.setProperty('fill-opacity', '0.4', 'important'); }
+    else { el.style.removeProperty('fill'); el.style.removeProperty('fill-opacity'); }
+  };
+  // The whole map, or only what just appeared or changed (`roots`): a change repaints only itself.
+  const paint = (roots) => {
+    const each = (selector, fn) => {
+      if (!roots) { document.querySelectorAll(selector).forEach(fn); return; }
+      for (const root of roots) {
+        if (root.matches(selector)) fn(root);
+        root.querySelectorAll(selector).forEach(fn);
+      }
+    };
+    let painted = 0;
+    let onMap = 0;
+    each(SEAT, (el) => { onMap++; if (paintSeat(el)) painted++; });
+    each(SECTION, paintSection);
+    // What the legend reports, so a map that stopped matching shows at once instead of looking unpriced.
+    if (!roots) globalThis.__tsSeatCount = { painted, onMap, priced: Object.keys(globalThis.__tsSeatPrices.seats).length };
   };
   const legend = () => {
     let box = document.getElementById('__ts-seat-prices');
@@ -148,6 +176,11 @@ function pagePaintSeats(data) {
       box.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;background:#111;color:#fff;font:500 12px/1.5 -apple-system,system-ui,sans-serif;padding:8px 12px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.35)';
       document.body.append(box);
     }
+    // Redrawn only when what it says changes: the redraw is itself a page change, and page changes
+    // call this again, so redrawing every time kept the page busy forever.
+    const key = JSON.stringify([globalThis.__tsSeatPrices.bands, globalThis.__tsSeatCount]);
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
     const money = (n) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
     const close = Object.assign(document.createElement('button'), { type: 'button', textContent: '✕' });
     close.setAttribute('aria-label', 'Hide seat prices legend');
@@ -159,23 +192,45 @@ function pagePaintSeats(data) {
     // Every price has its own colour; the legend names at most ten of them, cheapest to dearest.
     const all = globalThis.__tsSeatPrices.bands;
     const shown = all.length <= 10 ? all : Array.from({ length: 10 }, (_, i) => all[Math.round(i * (all.length - 1) / 9)]);
+    const count = globalThis.__tsSeatCount ?? { painted: 0, onMap: 0, priced: 0 };
+    const status = Object.assign(document.createElement('div'), {
+      textContent: count.priced === 0 ? 'Section prices only (zoom in for seats)'
+        : count.onMap === 0 ? `${count.priced} seat prices read; zoom in to see the seats`
+          : `${count.painted} of ${count.onMap} seats on screen coloured`,
+    });
+    status.id = '__ts-seat-count';
+    status.style.cssText = 'margin-top:4px;opacity:.7;font-size:11px';
     box.replaceChildren(title, ...shown.map((band) => {
       const row = document.createElement('div');
       const dot = document.createElement('span');
       dot.style.cssText = `display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;background:${band.color}`;
       row.append(dot, band.from === band.to ? money(band.from) : `${money(band.from)} – ${money(band.to)}`);
       return row;
-    }));
+    }), status);
   };
   paint();
   legend();
   if (!first) return;
-  // Seats are drawn as the map is zoomed and moved, so paint again whenever the map changes.
+  // Seats are drawn as the map is zoomed and moved: what appears (or changes its status) is painted, and
+  // the legend's count, which needs every seat, is taken again at most every 2 s.
+  let changed = new Set();
   let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
+  let recount = null;
+  const ours = (node) => node.hasAttribute('data-fleet-ring') || node.closest('#__ts-seat-prices');
+  new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'attributes') changed.add(record.target);
+      else for (const node of record.addedNodes) if (node.nodeType === 1 && !ours(node)) changed.add(node);
+    }
+    if (!changed.size || queued) return;
     queued = true;
-    setTimeout(() => { queued = false; paint(); }, 150);
+    setTimeout(() => {
+      queued = false;
+      const roots = [...changed].filter((node) => node.isConnected);
+      changed = new Set();
+      paint(roots);
+      recount ??= setTimeout(() => { recount = null; paint(); legend(); }, 2000);
+    }, 150);
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-statuses'] });
 }
 
