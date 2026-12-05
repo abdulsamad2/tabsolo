@@ -6,8 +6,9 @@
 // <path data-component="svg__section" data-section-id="…">. Ticketmaster changes its pages: expect
 // maintenance when those names stop matching.
 
-/** Cheapest first: the scale every price's colour is mixed from. */
-const BAND_COLORS = ['#1a9850', '#91cf60', '#fee08b', '#fc8d59', '#d73027'];
+/** Cheapest first: the scale every price's colour is mixed from. Deep, saturated stops: the pale yellow
+ * and light green of the usual green-to-red ramp vanish among Ticketmaster's grey seats. */
+const BAND_COLORS = ['#0b6b34', '#22a447', '#e0a000', '#ee6a12', '#c01c1c'];
 
 /** "GEYDU[A,Q[M,Q]]" → GEYDUA, GEYDUQM, GEYDUQQ: seat ids are sent as a tree of shared prefixes. */
 function expandPlaces(text) {
@@ -135,8 +136,11 @@ function pagePaintSeats(data) {
     const color = available ? colorOf(globalThis.__tsSeatPrices.seats[id]) : undefined;
     if (el.dataset.tsPrice === (color ?? '')) return color;
     el.dataset.tsPrice = color ?? '';
-    if (color) { el.style.setProperty('fill', color, 'important'); el.style.setProperty('stroke', '#222', 'important'); }
-    else { el.style.removeProperty('fill'); el.style.removeProperty('stroke'); }
+    if (color) {
+      el.style.setProperty('fill', color, 'important');
+      el.style.setProperty('fill-opacity', '1', 'important'); // the page fades some seats; a priced seat shows its full colour
+      el.style.setProperty('stroke', '#111', 'important');
+    } else { el.style.removeProperty('fill'); el.style.removeProperty('fill-opacity'); el.style.removeProperty('stroke'); }
     return color;
   };
   const paintSection = (el) => {

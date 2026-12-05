@@ -31,10 +31,10 @@ test('each seat gets its offer price and each section its cheapest', () => {
 });
 
 test('each different price gets its own colour, cheapest green and dearest red', () => {
-  assert.deepStrictEqual(priceBands([20, 10, 20]).map((b) => [b.from, b.to, b.color]), [[10, 10, '#1a9850'], [20, 20, '#d73027']]);
-  assert.deepStrictEqual(priceBands([7]).map((b) => b.color), ['#1a9850']);
+  assert.deepStrictEqual(priceBands([20, 10, 20]).map((b) => [b.from, b.to, b.color]), [[10, 10, '#0b6b34'], [20, 20, '#c01c1c']]);
+  assert.deepStrictEqual(priceBands([7]).map((b) => b.color), ['#0b6b34']);
   const bands = priceBands(Array.from({ length: 200 }, (_, i) => 20 + i * 1.5));
   assert.strictEqual(bands.length, 200);
   assert.strictEqual(new Set(bands.map((b) => b.color)).size, 200);
-  assert.deepStrictEqual([bands[0].color, bands[199].color], ['#1a9850', '#d73027']);
+  assert.deepStrictEqual([bands[0].color, bands[199].color], ['#0b6b34', '#c01c1c']);
 });

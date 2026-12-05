@@ -458,6 +458,12 @@ label > input, label > select, label > textarea { color: var(--text); font-size:
 .group-chip.collapsed { padding-right: 12px; }
 .tab.in-group { box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--group-color, transparent) 55%, transparent); }
 .tab.in-group[aria-selected="true"]::after { background: var(--group-color, var(--accent)); }
+/* The tab's own colour (panel swatches, Color menu): a dot at the front, and the selected underline in that colour. */
+.tab[style*="--tab-color"]::before {
+  content: ""; flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%;
+  background: var(--tab-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 35%, transparent);
+}
+.tab[style*="--tab-color"][aria-selected="true"]::after { background: var(--tab-color); height: 3px; }
 /* Dense mode for >15 tabs: thinner padding, smaller min width, hide the slot number so the favicon
  * and title take the horizontal space the strip has left. Order chip + close × stay visible. */
 .tabs-dense .tab { flex-basis: 110px; min-width: 60px; max-width: 160px; padding: 5px 6px 5px 8px; gap: 5px; }
@@ -576,7 +582,7 @@ code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; b
 /* ---------- Tab timers (quietly in the title area) ---------- */
 
 .tab .timer { flex: 0 0 auto; font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--subtle); }
-.tab .note-dot { flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%; background: var(--subtle); }
+.tab .note-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .tab.timer-done .timer { color: var(--burn); font-weight: 600; }
 .tab.timer-done {
   animation: tab-pulse 1.4s ease-in-out infinite;

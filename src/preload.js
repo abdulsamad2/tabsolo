@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('fleet', {
   invoke: (name, tabId, arg) => ipcRenderer.invoke('invoke', name, tabId, arg),
   setInsets: (insets) => ipcRenderer.send('layout-insets', insets),
   onState: (listener) => ipcRenderer.on('state', (_event, state) => listener(state)),
+  onFavicon: (listener) => ipcRenderer.on('favicon', (_event, id, icon) => listener(id, icon)),
   onFocusAddress: (listener) => ipcRenderer.on('focus-address', () => listener()),
   onTogglePanel: (listener) => ipcRenderer.on('toggle-panel', (_event, section) => listener(section)),
   onProfilesChanged: (listener) => ipcRenderer.on('profiles-changed', () => listener()),

@@ -35,6 +35,7 @@ server.listen(0, '127.0.0.1', () => {
   }));
   process.env.SEATSCOUTS_COMPANY_ID = '';
   process.env.SEATSCOUTS_API_TOKEN = '';
+  process.env.TABSOLO_BACKGROUND_LOADS = '4'; // the limit scales with the machine; the assertion below counts on 4
   require('../src/main.js');
 });
 

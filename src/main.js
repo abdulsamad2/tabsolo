@@ -29,6 +29,7 @@ const {
 // src/** + package.json), so build-icon.js writes this copy into src/ alongside it.
 const APP_ICON = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
 const { randomUUID, randomBytes, createCipheriv, createDecipheriv } = require('node:crypto');
+const os = require('node:os');
 const { normalizeConfig, validateConfig, createPool, fetchRemoteProxyList, proxyRule, proxyLabel, proxyKey, parseProxy, parseProxyList, serializeProxyLine, countAuthChallenge, toURL } = require('./proxy');
 const { checkProxies: checkProxyReputations } = require('./reputation');
 const { createOrderStatusStore } = require('./orderStatus');
@@ -111,6 +112,11 @@ function partitionSeed(partition) {
 // Sec-CH-UA client hints on navigations (only on fetches), and a Chrome UA without them is a one-line
 // bot check, so the three low-entropy hints Chrome sends on every https request are added here, first
 // in the header list like Chrome orders them. Idempotent: each session is patched once; later calls for the same session are no-ops.
+// Every request waits on this process for the callback, so it was measured (2026-12-06) whether the debugger's
+// user-agent override makes it redundant: it does not. With the override Chromium adds the three hints itself to
+// a document's images, scripts and fetches (Chrome brand included), but still none to navigations or to anything
+// a worker requests, and webRequest's `types` filter can't skip just images (it rejects 'other', which covers
+// service-worker scripts and prefetches). So it stays on every request; keep this process's event loop light instead.
 // Also installs a default-deny permission handler so sites can't silently get mic/camera/geolocation
 // — Electron's default-allow leaks mic/camera device labels (incl. "iPhone Microphone"), identifies
 // the user's hardware, and shows up as "Audio/Video Permissions: Granted Permanently" on fingerprint
@@ -153,10 +159,11 @@ const SHEETS_PARTITION = 'persist:google-sheets';
 const MAX_PROXY_AUTH_ATTEMPTS = 2;
 const TIMER_PRESETS = [1, 2, 5, 10, 15, 30, 60];
 const TAB_COLORS = [
-  ['Red', '#e03131'], ['Orange', '#f76707'], ['Amber', '#f59f00'], ['Yellow', '#fcc419'], ['Lime', '#74b816'],
-  ['Green', '#2f9e44'], ['Teal', '#0ca678'], ['Cyan', '#1098ad'], ['Sky', '#339af0'], ['Blue', '#1c7ed6'],
-  ['Indigo', '#4263eb'], ['Violet', '#7048e8'], ['Purple', '#ae3ec9'], ['Pink', '#d6336c'], ['Rose', '#f06595'],
-  ['Brown', '#8d5524'], ['Olive', '#82c91e'], ['Slate', '#495057'], ['Silver', '#adb5bd'], ['Black', '#111111'],
+  // Deep shades: a 10-pixel dot in a pastel disappears against the light theme.
+  ['Red', '#c92a2a'], ['Orange', '#d9480f'], ['Amber', '#e67700'], ['Yellow', '#f08c00'], ['Lime', '#5c940d'],
+  ['Green', '#2b8a3e'], ['Teal', '#087f5b'], ['Cyan', '#0b7285'], ['Sky', '#1971c2'], ['Blue', '#1864ab'],
+  ['Indigo', '#364fc7'], ['Violet', '#5f3dc4'], ['Purple', '#862e9c'], ['Pink', '#a61e4d'], ['Rose', '#c2255c'],
+  ['Brown', '#6b3f1a'], ['Olive', '#5c7a1e'], ['Slate', '#343a40'], ['Silver', '#868e96'], ['Black', '#111111'],
 ].map(([name, hex]) => ({ name, hex }));
 
 let win = null;
@@ -1072,6 +1079,7 @@ async function startSession(newConfig) {
 // clears the snapshot.
 function endSession({ keepSnapshot = false } = {}) {
   stopLiveOrders(); // no session to open order tabs into
+  const open = tabs.map((t) => t.partition);
   for (const tab of tabs) destroyTab(tab);
   tabs = [];
   groups = [];
@@ -1080,6 +1088,7 @@ function endSession({ keepSnapshot = false } = {}) {
   mode = 'launcher';
   if (!keepSnapshot) clearSessionState();
   sendState();
+  return forgetSessions(open); // resolves once fresh-start wipes are done (at once when the setting is off)
 }
 
 /** Per-tab proxy features need each tab to own its session. */
@@ -1094,8 +1103,20 @@ function newPartition() {
 
 /** Clears a private tab session once no tab uses it; persistent sessions (shared, profiles) are kept. */
 function releasePartition(partition) {
-  if (partition.startsWith('persist:') || tabs.some((t) => t.partition === partition)) return;
+  if (tabs.some((t) => t.partition === partition)) return;
+  if (partition.startsWith('persist:')) {
+    if (freshStartApplies(partition)) wipeSession(session.fromPartition(partition)).catch(() => {});
+    return;
+  }
   session.fromPartition(partition).clearStorageData().catch(() => {});
+}
+
+// Fresh start (Settings → Browsing): an account stays signed in only while one of its tabs is open. Its
+// saved session is wiped when its last tab closes and when TabSolo closes. The Google Sheets sign-in is
+// a tool, not an account, and is kept.
+const freshStartApplies = (partition) => settings.freshStart === true && partition.startsWith('persist:') && partition !== SHEETS_PARTITION;
+function forgetSessions(partitions) {
+  return Promise.all([...new Set(partitions)].filter(freshStartApplies).map((p) => wipeSession(session.fromPartition(p)).catch(() => {})));
 }
 
 // ---------- Tabs ----------
@@ -1314,6 +1335,7 @@ async function runPlaybookOnTab(tabId, playbookId, orderContext = null) {
   // and `next` the absolute index of the next step to run, so resumes never jump backwards.
   replayRuns.set(runId, { tabId, playbookId, orderContext, startedAt: Date.now(), log: [], tab, actions, offset: 0, next: 0 });
   tab.playbookRunId = runId;
+  updateTabThrottling();
   const script = buildReplayerScript(actions, { runId, stepDelayMs: 900 });
   try {
     await tab.view.webContents.executeJavaScript(script, true);
@@ -1345,6 +1367,7 @@ function stopPlaybook(runId) {
     tab.view.webContents.executeJavaScript('window.__fleetReplayRun = null;').catch(() => {});
   }
   if (tab) tab.playbookRunId = null;
+  updateTabThrottling();
 }
 
 ipcMain.on('record:action', (event, action) => {
@@ -1378,6 +1401,7 @@ ipcMain.on('replay:progress', (event, info) => {
   if (info.status === 'done' || info.status === 'cancelled' || info.status === 'miss' || info.status === 'error') {
     replayRuns.delete(info.runId);
     if (tab) tab.playbookRunId = null;
+    updateTabThrottling();
     if (info.status === 'done' || info.status === 'cancelled') {
       notify(`Playbook ${info.status === 'done' ? 'completed' : 'stopped'} on tab ${slot}.`);
       telemetryClient?.trackEvent(`playbook.${info.status}`);
@@ -1489,7 +1513,7 @@ function createView(tab) {
       partition: tab.partition,
       sandbox: true,
       contextIsolation: true,
-      backgroundThrottling: false,
+      backgroundThrottling: throttled(tab),
       preload: STEALTH_PRELOAD,
       // Runs the stealth preload inside every iframe too. Headless-chrome detectors (HEADCHR_IFRAME)
       // read window.chrome on a child frame; without this the top document is patched but iframes
@@ -1565,12 +1589,12 @@ function createView(tab) {
     // The tab may have moved on, or got a newer icon, while this one was downloading.
     if (!current() || tab.faviconSource !== source) return;
     tab.favicon = icon;
-    sendState();
+    sendFavicon(tab);
   });
   // Clear the favicon on navigation so a fast-nav flash from the previous site doesn't linger.
   contents.on('did-start-navigation', (details) => {
     if (!current() || !details.isMainFrame || details.isSameDocument) return;
-    tab.favicon = null;
+    if (tab.favicon) { tab.favicon = null; sendFavicon(tab); }
     tab.faviconSource = null;
     // about:blank is only the document the timezone override needs before the real page.
     if (details.url !== 'about:blank') reapplyPageClock(tab);
@@ -1580,7 +1604,14 @@ function createView(tab) {
   contents.on('did-start-navigation', (details) => {
     if (!current() || !details.isMainFrame || details.isSameDocument) return;
     tab.seatPrices = { ...newPrices(), requests: new Set() };
-    if (!settings.seatPrices || !TICKETMASTER.test(details.url) || !attachPageDebugger(contents)) return;
+    if (!settings.seatPrices || !TICKETMASTER.test(details.url)) {
+      // Off Ticketmaster, the page's network events would otherwise keep streaming to this process for good.
+      if (tab.networkEvents && contents.debugger.isAttached()) contents.debugger.sendCommand('Network.disable').catch(() => {});
+      tab.networkEvents = false;
+      return;
+    }
+    if (!attachPageDebugger(contents)) return;
+    tab.networkEvents = true;
     contents.debugger.sendCommand('Network.enable').catch(() => {});
   });
   contents.debugger.on('message', (_event, method, params) => {
@@ -1769,7 +1800,11 @@ function proxyZone(proxy) {
           const zone = zoneOf(await fetchJSONVia(ses, url, proxy));
           if (zone) return zone;
         }
-      } catch {}
+      } catch {} finally {
+        // The session object lives for the run; its cache, cookies and sockets needn't.
+        ses.clearStorageData().catch(() => {});
+        ses.closeAllConnections().catch(() => {});
+      }
       setTimeout(() => proxyZones.delete(key), 10 * 60 * 1000);
       return null;
     })());
@@ -1956,7 +1991,9 @@ function reapplyPageClock(tab) {
 // loads immediately and alone, and background tabs queue, loading BACKGROUND_LOADS at a time once it's done.
 // A load holds its slot until the page has loaded, failed, or LOAD_SLOT_MS passed (a stuck proxy
 // mustn't block the queue). Selecting a waiting tab loads it straight away.
-const BACKGROUND_LOADS = 4;
+// Sized to the machine: 4 was right on 8 cores; a 2-core laptop chokes on 4 and a 16-core desktop idles.
+// TABSOLO_BACKGROUND_LOADS overrides it (tests, support).
+const BACKGROUND_LOADS = Number(process.env.TABSOLO_BACKGROUND_LOADS) || Math.min(8, Math.max(3, Math.floor(os.availableParallelism() / 2)));
 const LOAD_SLOT_MS = 15000;
 const loadQueue = [];
 const loadSlots = new Map(); // tab -> timeout
@@ -3282,6 +3319,7 @@ function selectTab(id) {
   showSelected();
   // Background tabs stay muted; the active tab unmutes. Toggle only shifts audio, never navigates.
   updateTabAudioMuting();
+  updateTabThrottling();
   if (tab?.queuedLoad) startQueuedLoad(tab);
   sendState();
 }
@@ -3296,6 +3334,18 @@ function updateTabAudioMuting() {
     try { contents.setAudioMuted(globalMute || tab.id !== selectedId); } catch {}
   }
 }
+// Background tabs rest like Chrome's (timers once a second, no painting): that is what keeps 50 tabs from
+// eating the CPU the one in front needs. The tab in front never rests, even with the window minimised,
+// nor does a tab running a playbook, whose steps are page timers. Settings → Browsing turns it off.
+const throttled = (tab) => settings.throttleBackground !== false && tab.id !== selectedId && !tab.playbookRunId;
+function updateTabThrottling() {
+  for (const tab of tabs) {
+    const contents = tab.view?.webContents;
+    if (!contents || contents.isDestroyed()) continue;
+    try { contents.setBackgroundThrottling(!throttled(tab)); } catch {}
+  }
+}
+
 function toggleGlobalMute() {
   globalMute = !globalMute;
   updateTabAudioMuting();
@@ -3456,7 +3506,9 @@ function togglePinTab(tab) {
 function showSelected() {
   if (!win || win.isDestroyed()) return;
   for (const child of win.contentView.children) {
-    if (child !== selectedTab()?.view) win.contentView.removeChildView(child);
+    if (child === selectedTab()?.view) continue;
+    child.setVisible(false); // tells the page it is hidden, so a resting tab really rests; layout() shows it again
+    win.contentView.removeChildView(child);
   }
   const tab = selectedTab();
   if (mode === 'browser' && tab) {
@@ -3647,6 +3699,11 @@ async function faviconDataURL(tabSession, url) {
   } catch { return null; }
 }
 
+// Icons travel on their own, not inside every state update: 50 tabs' icons are too much to stringify ten times a second.
+function sendFavicon(tab) {
+  if (win && !win.isDestroyed()) win.webContents.send('favicon', tab.id, tab.favicon ?? null);
+}
+
 function sendState() {
   if (stateTimer) return;
   const wait = Math.max(0, lastStateAt + STATE_INTERVAL_MS - Date.now());
@@ -3717,7 +3774,6 @@ function snapshot() {
         timerDone: tab.timerDone,
         profileId: profile?.id ?? null,
         profileName: profile?.profile ?? null,
-        favicon: tab.favicon ?? null,
         muted: contents.isAudioMuted?.() ?? false,
         pinned: Boolean(tab.pinned),
         attention: Boolean(tab.attention),
@@ -3842,7 +3898,10 @@ function runCommand(name, tabId, arg) {
   if (tab) return command(tab, arg);
 }
 
-ipcMain.handle('get-initial', () => ({ config, state: snapshot(), palette: TAB_COLORS, timerPresets: TIMER_PRESETS }));
+ipcMain.handle('get-initial', () => ({
+  config, state: snapshot(), palette: TAB_COLORS, timerPresets: TIMER_PRESETS,
+  favicons: Object.fromEntries(tabs.filter((t) => t.favicon).map((t) => [t.id, t.favicon])),
+}));
 ipcMain.handle('validate', (_event, raw) => validateConfig(normalizeConfig(raw)));
 ipcMain.handle('launch', async (_event, raw) => {
   const { group: _group, ...settingsForm } = raw ?? {};
@@ -4658,7 +4717,7 @@ app.on('will-quit', () => {
  * opens, including a check that finished before the window had loaded.
  */
 const UPDATE_CHECK_INTERVAL = 2 * 60 * 60 * 1000;
-const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: false, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true };
+const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: false, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true, throttleBackground: true, freshStart: false };
 let settings = { ...SETTINGS_DEFAULTS };
 let autoUpdater = null;
 let updateStatus = { kind: 'idle' };
@@ -4693,6 +4752,7 @@ function saveSettings(input) {
   }
   writeData('settings.json', settings);
   if (typeof input?.matchProxyTimezone === 'boolean') clockSettingChanged();
+  if (typeof input?.throttleBackground === 'boolean') updateTabThrottling();
   if (typeof input?.autoOpenOrders === 'boolean' || typeof input?.ordersPage === 'boolean') {
     if ((settings.ordersPage || settings.autoOpenOrders) && mode === 'browser') startLiveOrders();
     else stopLiveOrders();
@@ -4811,8 +4871,16 @@ function startAutoUpdater() {
 
 app.on('window-all-closed', () => {
   // Keep the saved tabs so the next launch (or macOS dock reactivate) can still offer to restore them.
-  endSession({ keepSnapshot: true });
-  if (process.platform !== 'darwin') app.quit();
+  endSession({ keepSnapshot: true }).finally(() => { if (process.platform !== 'darwin') app.quit(); });
+});
+
+// Quitting with the window still open (Cmd+Q, the menu) skips window-all-closed; the fresh-start wipe
+// must still finish before the process goes.
+let quitAfterWipe = false;
+app.on('before-quit', (event) => {
+  if (quitAfterWipe || settings?.freshStart !== true || tabs.length === 0) return;
+  event.preventDefault();
+  endSession({ keepSnapshot: true }).finally(() => { quitAfterWipe = true; app.quit(); });
 });
 
 // macOS also fires activate at launch, while startup is still checking the license and loading

@@ -525,8 +525,8 @@ app.whenReady().then(async () => {
     assert.ok(results.identity.page.includes('Google Chrome') && results.identity.worker.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
     const seatColours = () => seatPage(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
-    const green = ['#1a9850', 'rgb(26, 152, 80)'];
-    const red = ['#d73027', 'rgb(215, 48, 39)'];
+    const green = ['#0b6b34', 'rgb(11, 107, 52)'];
+    const red = ['#c01c1c', 'rgb(192, 28, 28)'];
     assert.deepEqual(results.seats, { s_1: green, 's_2:102': red, AAB: green, AAC: green, SOLD: ['', 'rgb(0, 0, 0)'], STD: red });
     results.seatLegend = await seatPage(`document.querySelector('#__ts-seat-prices').innerText`);
     assert.match(results.seatLegend, /\$50[\s\S]*\$100[\s\S]*\$300/);

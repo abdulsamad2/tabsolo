@@ -153,6 +153,7 @@ function formatRemaining(endsAt) {
 // pure renderer concept that drives bulk commands (e.g. Close selected tabs) when the user acts.
 const multi = new Set();
 
+const favicons = new Map(); // tab id -> data: URL; icons arrive on their own, not with every state update
 function renderTabs() {
   // Index existing DOM by role-prefixed key so group chips and tab divs don't collide.
   const existing = new Map();
@@ -212,8 +213,9 @@ function renderTabs() {
     if (tab.orderId) { chip.textContent = `#${tab.orderId}`; chip.hidden = false; }
     else chip.hidden = true;
     const fav = el.querySelector('.favicon');
-    if (tab.favicon && !tab.loading) {
-      if (fav.src !== tab.favicon) fav.src = tab.favicon;
+    const icon = favicons.get(tab.id);
+    if (icon && !tab.loading) {
+      if (fav.src !== icon) fav.src = icon;
       fav.hidden = false;
     } else fav.hidden = true;
     const timer = el.querySelector('.timer');
@@ -1562,6 +1564,8 @@ function renderUpdates() {
   $('#setting-native-apis').checked = settings.nativePageAPIs === true;
   $('#setting-human-input').checked = settings.humanInput !== false;
   $('#setting-seat-prices').checked = settings.seatPrices !== false;
+  $('#setting-throttle-bg').checked = settings.throttleBackground !== false;
+  $('#setting-fresh-start').checked = settings.freshStart === true;
   $('#setting-auto-open-orders').checked = settings.autoOpenOrders === true;
   $('#setting-orders-page').checked = settings.ordersPage === true;
   $('#setting-order-alarm').checked = settings.orderAlarm !== false;
@@ -1672,7 +1676,7 @@ $('#update-dismiss').addEventListener('click', () => {
   bannerDismissedFor = `${status.kind}:${status.version ?? ''}`;
   renderUpdates();
 });
-for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-native-apis', 'nativePageAPIs'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-orders-page', 'ordersPage'], ['#setting-order-alarm', 'orderAlarm'], ['#setting-telemetry', 'telemetryEnabled']]) {
+for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-native-apis', 'nativePageAPIs'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-throttle-bg', 'throttleBackground'], ['#setting-fresh-start', 'freshStart'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-orders-page', 'ordersPage'], ['#setting-order-alarm', 'orderAlarm'], ['#setting-telemetry', 'telemetryEnabled']]) {
   $(selector).addEventListener('change', async (event) => {
     updateInfo = await window.fleet.saveSettings({ [key]: event.target.checked });
     renderUpdates();
@@ -3622,7 +3626,7 @@ function renderPalette() {
     let host = '';
     try { host = new URL(t.url).host; } catch {}
     li.innerHTML = `<span class="slot">${t.slot}</span>` +
-      (t.favicon ? `<img src="${escapeHTML(t.favicon)}" alt="">` : '') +
+      (favicons.get(t.id) ? `<img src="${escapeHTML(favicons.get(t.id))}" alt="">` : '') +
       `<span>${escapeHTML(t.title)}</span>` +
       `<span class="meta">${escapeHTML([t.profileName, host].filter(Boolean).join(' · '))}</span>`;
     return li;
@@ -3790,10 +3794,17 @@ const KNOWN_DESTINATIONS = [
 const RECENT_URL_KEY = 'fleet.recentUrls';
 let recentUrls = [];
 try { recentUrls = JSON.parse(localStorage.getItem(RECENT_URL_KEY) ?? '[]'); } catch {}
-function rememberURL(url) {
-  if (!/^https?:/i.test(url)) return;
-  recentUrls = [url, ...recentUrls.filter((u) => u !== url)].slice(0, 50);
-  try { localStorage.setItem(RECENT_URL_KEY, JSON.stringify(recentUrls)); } catch {}
+function rememberURL(url) { rememberURLs([url]); }
+// One write for the lot, and none when nothing moved: this runs for every tab on every state update.
+function rememberURLs(urls) {
+  for (const url of urls) {
+    if (typeof url !== 'string' || !/^https?:/i.test(url)) continue;
+    recentUrls = [url, ...recentUrls.filter((u) => u !== url)].slice(0, 50);
+  }
+  const json = JSON.stringify(recentUrls);
+  if (json === rememberURLs.written) return;
+  rememberURLs.written = json;
+  try { localStorage.setItem(RECENT_URL_KEY, json); } catch {}
 }
 
 const addressSuggest = $('#address-suggest');
@@ -3892,7 +3903,9 @@ new ResizeObserver(reportInsets).observe($('#chrome'));
 window.fleet.onState((next) => {
   // Learn from where the user has actually been: any URL in the current state that isn't already
   // in the recent list is prepended. Keeps the autocomplete tied to real usage.
-  for (const t of next.tabs ?? []) if (t.url) rememberURL(t.url);
+  rememberURLs((next.tabs ?? []).map((t) => t.url));
+  const open = new Set((next.tabs ?? []).map((t) => t.id));
+  for (const id of [...favicons.keys()]) if (!open.has(id)) favicons.delete(id);
   // Drop a shown OTP once it's been used: its tab navigated away (code submitted), the tab closed,
   // or it's older than the OTP lifetime. Stops the user re-copying a stale code on the next login.
   for (const [pid, origin] of otpCodeOrigin) {
@@ -3908,6 +3921,11 @@ window.fleet.onState((next) => {
   if (!$('#group-sheet').hidden && groupDialog.renaming === null) renderGroupDialog();
 });
 window.fleet.onFocusAddress(() => address.focus());
+window.fleet.onFavicon((id, icon) => {
+  if (icon) favicons.set(id, icon);
+  else favicons.delete(id);
+  if (state?.mode === 'browser') renderTabs();
+});
 
 Promise.all([window.fleet.getInitial(), window.fleet.getSnippets(), window.fleet.listProfiles()]).then(([initial, savedSnippets, savedProfiles]) => {
   palette = initial.palette;
@@ -3930,6 +3948,7 @@ Promise.all([window.fleet.getInitial(), window.fleet.getSnippets(), window.fleet
     panelOpen = localStorage.getItem('panelOpen') === '1';
   } catch {}
   setPanelOpen(panelOpen);
+  for (const [id, icon] of Object.entries(initial.favicons ?? {})) favicons.set(id, icon);
   state = initial.state;
   render();
   $('#boot').hidden = true; // initial state is in; drop the startup placeholder
