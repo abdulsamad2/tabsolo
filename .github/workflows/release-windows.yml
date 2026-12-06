@@ -1,0 +1,31 @@
+# Builds the Windows installer + portable exe on a real Windows runner (no wine) and attaches them to
+# an existing GitHub release. Run it from the Actions tab or: gh workflow run release-windows.yml -f tag=v1.0.9
+name: Release Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach the Windows build to (e.g. v1.0.9)
+        required: true
+        default: v1.0.9
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run dist:win
+      - name: Attach Windows build to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ inputs.tag }}" dist/*.exe dist/*.exe.blockmap dist/latest.yml --repo "${{ github.repository }}" --clobber
