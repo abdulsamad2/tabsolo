@@ -88,6 +88,14 @@ app.whenReady().then(async () => {
 
     const lookAlikes = await run(['Upper 108', 'Lower 108'], '108');
     assert.deepEqual([lookAlikes.marked, lookAlikes.clicks], [[], []], 'look-alike sections: nothing picked');
+
+    // Auto-click (the test harness and auto-open with autoClick): seats are clicked without a key press, and
+    // the Reserve button Ticketmaster shows once seats are picked is pressed too. Nothing is touched before it appears.
+    await win.webContents.executeJavaScript(`document.onclick = (e) => { clicks.push(e.target.id); if (e.target.id === 'b6' && !document.querySelector('#reserve')) {
+      const b = document.createElement('button'); b.id = 'reserve'; b.setAttribute('data-bdd', 'offer-card-cta'); b.textContent = 'Reserve Tickets'; document.body.append(b); } }; 0`);
+    const auto = await runPage(MAP('8', '108'), { section: '108', row: 'M', low_seat: 5, high_seat: 6, autoClick: true });
+    assert.deepEqual(auto.clicks, ['b5', 'b6', 'reserve'], 'both seats, then the Reserve button that appeared');
+    assert.equal(auto.after, 'Clicked "Reserve Tickets". Finish checkout manually.');
     console.log('✔ seat finder');
     app.exit(0);
   } catch (error) {

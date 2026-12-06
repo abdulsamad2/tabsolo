@@ -1590,6 +1590,7 @@ async function openSettings() {
   $('#setting-theme').value = document.documentElement.dataset.theme ?? 'system';
   renderSyncSettings();
   renderPortalSettings();
+  renderDiscoverySettings();
   renderTextChest();
   updateInfo = await window.fleet.getUpdateInfo();
   renderUpdates();
@@ -1818,15 +1819,23 @@ setInterval(() => {
 
 const filled = (value) => value !== null && value !== undefined && value !== '';
 const seatText = (order) => order.seats ?? [order.low_seat, order.high_seat].filter(filled).filter((seat, i, all) => all.indexOf(seat) === i).join('–');
-/** Fan or broker inventory (or standard), from the listing tags Automatiq keeps on the order, as the portal reads them. */
+/**
+ * Fan or broker inventory (or standard), from the listing tags Automatiq keeps on the order, as the portal
+ * reads them, or from the listing's internal notes: the team writes the type there, and the notes come
+ * with every order while the tags often arrive only later.
+ */
 function inventoryKind(order) {
   const tags = order.last_seen_inventory_tags ?? order.inventory_tags;
-  const text = (Array.isArray(tags) ? tags.join(' ') : String(tags ?? '')).toUpperCase();
-  if (text.includes('BROKER')) return { key: 'broker', label: 'Broker' };
-  if (text.includes('RESALE') || text.includes('FAN')) return { key: 'fan', label: 'Fan' };
-  if (text.includes('STANDARD')) return { key: 'standard', label: 'Standard' };
+  const text = [Array.isArray(tags) ? tags.join(' ') : tags, order.last_seen_internal_notes ?? order.internal_notes].map((part) => String(part ?? '')).join(' ').toUpperCase();
+  if (/\bBROKER\b/.test(text)) return { key: 'broker', label: 'Broker' };
+  if (/\bRESALE\b|\bFAN\b/.test(text)) return { key: 'fan', label: 'Fan' };
+  if (/\bSTANDARD\b/.test(text)) return { key: 'standard', label: 'Standard' };
   return null;
 }
+/** The marketplace the order was sold on, coloured as on the Orders page. */
+const marketplacePill = (order) => (order.marketplace
+  ? Object.assign(document.createElement('span'), { className: `marketplace-pill mp-${String(order.marketplace).replace(/[^a-z0-9_]/gi, '-').toLowerCase()}`, textContent: titleCase(order.marketplace), title: `Sold on ${titleCase(order.marketplace)}` })
+  : '');
 const kindBadge = (order) => {
   const kind = inventoryKind(order);
   return kind ? Object.assign(document.createElement('span'), { className: `kind-badge k-${kind.key}`, textContent: kind.label, title: `${kind.label} inventory` }) : '';
@@ -1911,6 +1920,8 @@ function drawOrder(held) {
   $in('#order-title').replaceChildren(
     el('span', { className: `status-dot s-${order.status ?? 'unknown'}`, title: titleCase(order.status ?? '') }),
     el('span', { className: 'note-summary', title: `Order #${order.order_id ?? order.id ?? ''}`, textContent: [order.event_name ?? `#${order.order_id ?? order.id ?? ''}`, order.section && `Sec ${order.section}`, order.row && `Row ${order.row}`].filter(Boolean).join(' · ') }),
+    // The price stays in view when the note is folded to its title.
+    filled(order.total) ? el('b', { className: 'note-total', textContent: money(order.total), title: 'Order total' }) : '',
     kindBadge(order),
   );
 
@@ -1918,13 +1929,13 @@ function drawOrder(held) {
   const head = el('div', { className: 'note-event' });
   head.append(el('span', { textContent: [eventDate(order.occurs_at), [order.venue_name ?? order.venue, order.city].filter(Boolean).join(', ')].filter(Boolean).join(' · ') }));
   const meta = el('div', { className: 'order-meta' });
-  meta.append(statusPill(order.status), orderClock(times), untilEvent(order.occurs_at) ?? '', kindBadge(order), order.marketplace ? el('span', { textContent: titleCase(order.marketplace) }) : '');
+  meta.append(statusPill(order.status), marketplacePill(order), orderClock(times), untilEvent(order.occurs_at) ?? '');
   rows.push(head, meta, el('p', { id: 'order-seat-status', className: 'seat-status', hidden: true }));
   if (order.issue_note) rows.push(el('p', { className: 'order-issue', textContent: `Flagged: ${order.issue_note}. Clear the flag in the portal to confirm.` }));
 
   // The seats, big: each one copies with a click.
   const seats = el('div', { className: 'seat-chips' });
-  for (const [label, value] of [['Sec', order.section], ['Row', order.row], ['Seats', seatText(order)], ['Qty', order.quantity]]) {
+  for (const [label, value] of [['Sec', order.section], ['Row', order.row], ['Seats', seatText(order)], ['Qty', order.quantity], ['Total', money(order.total)]]) {
     if (!filled(value)) continue;
     const chip = iconButton('', 'copy', `Copy ${label}`, { value, label });
     chip.className = 'seat-chip';
@@ -2227,6 +2238,34 @@ $('#portal-test').addEventListener('click', async () => {
   const result = await window.fleet.testPortal();
   status.classList.add(result.error ? 'error' : 'ok');
   status.textContent = result.error ?? ['Connected — the portal accepted the key.', result.warning].filter(Boolean).join(' ');
+});
+
+// Ticketmaster Discovery key: the same save / test / remove form as the portal.
+const discoveryForm = $('#discovery-form');
+async function renderDiscoverySettings(info, note) {
+  info ??= await window.fleet.getDiscoverySettings();
+  discoveryForm.elements.key.value = '';
+  discoveryForm.elements.key.placeholder = info.hasKey ? 'Saved — paste a new key to replace it' : 'Consumer key from developer.ticketmaster.com';
+  $('#discovery-clear').hidden = !info.hasKey;
+  const status = $('#discovery-status');
+  status.classList.remove('error', 'ok');
+  status.textContent = info.warning ?? note ?? (info.source === 'env' ? 'Using the key from .env.local.' : info.hasKey ? 'Orders open on their event page.' : 'Not set up: orders open the Ticketmaster search.');
+}
+discoveryForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const key = discoveryForm.elements.key.value.trim();
+  if (!key) return;
+  renderDiscoverySettings(await window.fleet.saveDiscoverySettings({ key }), 'Saved.');
+});
+$('#discovery-clear').addEventListener('click', async () => renderDiscoverySettings(await window.fleet.saveDiscoverySettings({ clear: true }), 'Key removed.'));
+$('#discovery-test').addEventListener('click', async () => {
+  const key = discoveryForm.elements.key.value.trim();
+  if (key) await renderDiscoverySettings(await window.fleet.saveDiscoverySettings({ key }));
+  const status = $('#discovery-status');
+  status.textContent = 'Testing…';
+  const result = await window.fleet.testDiscovery();
+  status.classList.add(result.error ? 'error' : 'ok');
+  status.textContent = result.error ?? `Ticketmaster accepted the key${result.remaining ? ` (${result.remaining} lookups left today)` : ''}.`;
 });
 
 // ---------- Automatiq Sync: orders ----------

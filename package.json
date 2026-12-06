@@ -1,7 +1,7 @@
 {
   "name": "tabsolo",
   "productName": "TabSolo",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Multi-session browser with a separate session and proxy per tab.",
   "main": "src/main.js",
   "private": true,
@@ -22,6 +22,7 @@
   "build": {
     "appId": "app.tabsolo.browser",
     "productName": "TabSolo",
+    "afterPack": "./scripts/fuses.js",
     "generateUpdatesFilesForAllChannels": true,
     "files": [
       "src/**/*",

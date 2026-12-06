@@ -490,7 +490,7 @@
         <label class="check"><input id="setting-native-apis" type="checkbox"><span>Native page APIs (login compatibility)<small class="hint">Disable injected canvas, audio and other page API modifications. Reload open tabs after changing this. Cookies, proxies and clipboard support stay intact; browser identity and clock settings are unchanged. Does not bypass human verification.</small></span></label>
         <label class="check"><input id="setting-match-tz" type="checkbox"><span>Match each tab's clock to its proxy<small class="hint">Sites see the local time where the tab's proxy is. Your computer's clock is not changed.</small></span></label>
         <label class="check"><input id="setting-human-input" type="checkbox"><span>Fill forms like a person (safer)<small class="hint">Clicks and types into each field, one tab at a time, so sites don't see a bot. Off: instant fill on every tab, but easier to get flagged.</small></span></label>
-        <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">Cheapest seats green, dearest red, with a price key. Works on pages you open after changing it.</small></span></label>
+        <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">Once zoomed in to the seats: cheapest green, dearest red. Sections and resale seats keep Ticketmaster's own colours. A resale seat's details gain a Fan or Broker badge (our best guess, by the scraper's rules). A folded price key in the corner opens with a click. Works on pages you open after changing it.</small></span></label>
         <label class="check"><input id="setting-throttle-bg" type="checkbox"><span>Rest background tabs (saves CPU)<small class="hint">Tabs you aren't looking at pause their animations and slow their timers, as Chrome does. The tab in front and tabs running a playbook always run at full speed.</small></span></label>
         <label class="check"><input id="setting-fresh-start" type="checkbox"><span>Fresh start: log out when a tab closes<small class="hint">An account stays signed in only while one of its tabs is open. Closing its last tab, or closing TabSolo, deletes that account's cookies and logins. Off: logins are kept for next time. Plain tabs always start fresh.</small></span></label>
       </section>
@@ -543,6 +543,20 @@
             <button type="button" id="portal-clear" class="danger" hidden>Disconnect</button>
           </div>
           <p id="portal-status" class="hint" role="status"></p>
+        </form>
+      </section>
+
+      <section class="settings-group orders-feature" hidden>
+        <h3>Ticketmaster event pages</h3>
+        <p class="hint">Optional. With a free <strong>Discovery API</strong> key from developer.ticketmaster.com, an order opens on its event page, matched by name, date and venue. Without one, or when the show can't be told apart from another, it opens the Ticketmaster search. The key is stored encrypted.</p>
+        <form id="discovery-form" class="sync-form" autocomplete="off">
+          <label>Discovery API key<input name="key" type="password" spellcheck="false"></label>
+          <div class="inline">
+            <button type="submit" class="primary-soft">Save</button>
+            <button type="button" id="discovery-test">Test key</button>
+            <button type="button" id="discovery-clear" class="danger" hidden>Remove key</button>
+          </div>
+          <p id="discovery-status" class="hint" role="status"></p>
         </form>
       </section>
 

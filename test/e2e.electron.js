@@ -84,35 +84,55 @@ const SEAT_MAP = `<title>seats</title><svg width="300" height="100">
   <circle data-component="svg__seat" data-id="AAC" data-statuses="is-available" cx="20" cy="10" r="4"/>
   <circle data-component="svg__seat" data-id="SOLD" data-statuses="is-sold" cx="30" cy="10" r="4"/>
   <circle data-component="svg__seat" data-id="STD" data-statuses="is-available" cx="110" cy="10" r="4"/>
-</svg><button id="accept">Accept &amp; Continue</button><iframe src="/never"></iframe><script>
+  <circle data-component="svg__seat" data-id="STB" data-statuses="is-available" cx="120" cy="10" r="4"/>
+</svg><aside style="position:absolute;left:400px;top:0;width:200px;height:200px"><p id="listing">Verified Resale Ticket</p></aside>
+<button id="accept">Accept &amp; Continue</button><iframe src="/never"></iframe><script>
+  // The page's own seat details: a card under the seat the pointer is on, reused from seat to seat with
+  // only its text changed, as React does. It calls fan and broker resale the same.
+  addEventListener('mouseover', (event) => {
+    const seat = event.target.closest('circle');
+    let card = document.querySelector('#card');
+    if (!seat || window.noCard) { card?.remove(); return; }
+    if (!card) {
+      card = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'card' }));
+      card.append(Object.assign(document.createElement('p'), { className: 'type', textContent: ' ' }));
+    }
+    const box = seat.getBoundingClientRect();
+    card.style.cssText = 'position:absolute;width:240px;height:120px;left:' + (box.left - 100) + 'px;top:' + (box.bottom + 10) + 'px';
+    card.firstChild.firstChild.nodeValue = seat.dataset.id.startsWith('ST') ? 'Standard Ticket' : 'Verified Resale Ticket';
+  });
   // The iframe never loads, like Ticketmaster's ad frames: the page never stops loading and we must still colour it.
   // As on the real site: resale seats are only drawn once the resale notice is accepted.
   document.querySelector('#accept').onclick = () => {
     const seat = document.querySelector('circle').cloneNode();
-    Object.assign(seat.dataset, { id: 'AAD', tsPrice: '' });
+    Object.assign(seat.dataset, { id: 'STC', tsPrice: '' });
     seat.removeAttribute('style');
     seat.setAttribute('cx', 40);
     document.querySelector('svg').append(seat);
   };
   const prices = [{ displayPrice: 30000 }];
+  // AAB is resale as well as in the standard state: the resale colour wins. STB's price is in the facets response.
   document.querySelector('path')['__reactFiber$e2e'] = { type() {}, memoizedState: { next: null, memoizedState: {
-    places: [{ placeId: 'STD', isAvailable: true, offers: [{ prices }] }], sections: [{ name: '102', offers: [{ prices }] }],
+    places: [{ placeId: 'STD', isAvailable: true, offers: [{ prices }] }, { placeId: 'STC', isAvailable: true, offers: [{ prices }] }, { placeId: 'AAB', isAvailable: true, offers: [{ prices }] }],
+    sections: [{ name: '102', offers: [{ prices }] }],
   } } };
   fetch('/api/ismds/event/1/facets?show=places').then(() => fetch('/avsc/events/1/availability'));
 </script>`;
-const SEAT_FACETS = {
-  facets: [
-    { available: true, offers: ['o1'], shapes: ['s_1'], places: ['AA[B,C,D]'] },
-    { available: true, offers: ['o2'], shapes: [], places: ['SOLD'] },
-  ],
-  _embedded: { offer: [{ offerId: 'o1', totalPrice: 50 }, { offerId: 'o2', totalPrice: 100 }] },
-};
+// Raw, as Ticketmaster sends it: a broker's resale price is a bare integer, a fan's has decimals.
+const SEAT_FACETS = `{ "facets" : [
+  { "available" : true, "inventoryTypes" : [ "resale" ], "offers" : [ "o1" ], "shapes" : [ "s_1" ], "places" : [ "AA[B,D]" ] },
+  { "available" : true, "inventoryTypes" : [ "resale" ], "offers" : [ "o2" ], "places" : [ "AAC", "SOLD" ] },
+  { "available" : true, "inventoryTypes" : [ "primary" ], "offers" : [ "o3" ], "places" : [ "STB" ] } ],
+  "_embedded" : { "offer" : [
+    { "offerId" : "o1", "inventoryType" : "resale", "listPrice" : 166, "totalPrice" : 190.5 },
+    { "offerId" : "o2", "inventoryType" : "resale", "listPrice" : 222.00 },
+    { "offerId" : "o3", "inventoryType" : "primary", "listPrice" : 450.00 } ] } }`;
 function seatMapServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-e2e-cert-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=e2e.ticketmaster.com',
     '-keyout', path.join(dir, 'key.pem'), '-out', path.join(dir, 'cert.pem')], { stdio: 'ignore' });
   return https.createServer({ key: fs.readFileSync(path.join(dir, 'key.pem')), cert: fs.readFileSync(path.join(dir, 'cert.pem')) }, (req, res) => {
-    if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(SEAT_FACETS));
+    if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(SEAT_FACETS);
     if (req.url === '/never') return; // left hanging on purpose
     if (req.url.includes('/availability')) return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from([1, 2, 3]));
     res.writeHead(200, { 'content-type': 'text/html' }).end(SEAT_MAP);
@@ -135,7 +155,8 @@ const SYNC_ORDERS = Array.from({ length: 120 }, (_, i) => ({
   venue_name: 'Crypto.com Arena', occurs_at: '2026-12-01T19:30:00', order_date: '2026-10-20T08:15:00',
   section: '112', row: 'F', low_seat: '5', high_seat: '6', quantity: 2, unit_price: '120.5', total: '241.00',
   delivery: 'mobile', in_hand: '2026-11-30', error_reason: null, auto_fulfill: true,
-  last_seen_inventory_tags: i % 2 ? 'resale broker' : 'resale fan inventory',
+  // The type is in the listing's tags, or only in its internal notes: the badge reads both.
+  last_seen_inventory_tags: i % 2 ? 'resale broker' : '', last_seen_internal_notes: i % 2 ? '' : 'Fan tickets, deliver by 5pm',
 }));
 // The same server stands in for the scraper portal's order route (its key, not Sync's, guards it).
 const portalRequests = [];
@@ -505,7 +526,8 @@ app.whenReady().then(async () => {
     assert.equal(results.autoOTP, '482913');
     assert.deepEqual(textChestRequests[0], { number: '18045550100', auth: `Basic ${Buffer.from('tc-e2e-key:').toString('base64')}` });
 
-    // Seat prices: available seats take our colour for their price, sold seats are left alone.
+    // Seat prices: available standard seats take our colour for their price; sold seats, resale seats and
+    // the sections are left alone. The price key starts folded and opens with a click.
     // The page never stops loading (its iframe hangs), so read it without waiting for the load to end.
     await run('navigate', 'https://e2e.ticketmaster.com/event/1');
     await waitFor(() => loginTab.getURL() === 'https://e2e.ticketmaster.com/event/1', 'the seat map');
@@ -527,9 +549,12 @@ app.whenReady().then(async () => {
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
     const green = ['#0b6b34', 'rgb(11, 107, 52)'];
     const red = ['#c01c1c', 'rgb(192, 28, 28)'];
-    assert.deepEqual(results.seats, { s_1: green, 's_2:102': red, AAB: green, AAC: green, SOLD: ['', 'rgb(0, 0, 0)'], STD: red });
+    const untouched = ['', 'rgb(0, 0, 0)'];
+    assert.deepEqual(results.seats, { s_1: untouched, 's_2:102': untouched, AAB: untouched, AAC: untouched, SOLD: untouched, STD: green, STB: red });
+    assert.equal(await seatPage(`document.querySelector('#__ts-seat-prices').innerText`), 'Seat prices ▸', 'the price key starts folded');
+    await seatPage(`document.querySelector('#__ts-seat-prices button').click()`);
     results.seatLegend = await seatPage(`document.querySelector('#__ts-seat-prices').innerText`);
-    assert.match(results.seatLegend, /\$50[\s\S]*\$100[\s\S]*\$300/);
+    assert.match(results.seatLegend, /Seat prices ✕[\s\S]*\$300[\s\S]*\$450[\s\S]*Resale seats: 2 fan · 2 broker$/);
     // Once painted, the page goes quiet: the legend redrawing itself on every change kept it busy forever.
     results.seatPageChanges = await seatPage(`new Promise((resolve) => {
       let changes = 0;
@@ -539,10 +564,37 @@ app.whenReady().then(async () => {
     })`);
     assert.equal(results.seatPageChanges, 0, 'the seat-price page keeps changing by itself');
     assert.deepEqual(await seatPage(`Object.keys(window).filter((key) => key.startsWith('__ts'))`), [], 'the page cannot see the price list');
-    // Seats drawn later (resale, after its notice is accepted) are coloured too; a seat that sells loses its colour.
-    await seatPage(`document.querySelector('#accept').click(); document.querySelector('[data-id="AAC"]').dataset.statuses = 'is-sold'`);
-    results.seatsLater = await waitFor(async () => { const seen = await seatColours(); return seen.AAD?.[0] && !seen.AAC[0] && { AAD: seen.AAD, AAC: seen.AAC }; }, 'later seats coloured');
-    assert.deepEqual(results.seatsLater, { AAD: green, AAC: ['', 'rgb(0, 0, 0)'] });
+    // The page's own seat details call fan and broker resale the same: a badge beside that line says which.
+    // Where the details can't be found (here: none open), a tag beside the seat says it instead.
+    const pointAt = (id) => seatPage(`document.querySelector('[data-id="${id}"]').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
+    const seatKind = () => seatPage(`(() => {
+      const tip = document.querySelector('#__ts-seat-tip');
+      const badge = document.querySelector('#__ts-seat-kind');
+      return { badge: badge ? badge.parentElement.className + ': ' + badge.parentElement.textContent : '', tag: tip && tip.style.display !== 'none' ? tip.textContent : '' };
+    })()`);
+    await seatPage('window.noCard = true');
+    await pointAt('AAB');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(await seatKind(), { badge: '', tag: 'Resale · Broker · $190.50' }, 'no seat details: the tag beside the seat');
+    await seatPage('window.noCard = false');
+    results.seatKinds = [];
+    for (const id of ['AAB', 'AAC', 'STD', 'AAC', 'SOLD']) {
+      await pointAt(id);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      results.seatKinds.push(await seatKind());
+    }
+    assert.deepEqual(results.seatKinds, [
+      { badge: 'type: Verified Resale TicketBroker', tag: '' },
+      { badge: 'type: Verified Resale TicketFan', tag: '' },
+      { badge: '', tag: '' }, // a standard seat: the page's details already say so
+      { badge: 'type: Verified Resale TicketFan', tag: '' },
+      { badge: '', tag: '' }, // sold
+    ]);
+    assert.equal(await seatPage(`document.querySelector('#listing').textContent`), 'Verified Resale Ticket', 'a listing beside the map is not badged');
+    // Seats drawn later (as the map is zoomed) are coloured too; a seat that sells loses its colour.
+    await seatPage(`document.querySelector('#accept').click(); document.querySelector('[data-id="STD"]').dataset.statuses = 'is-sold'`);
+    results.seatsLater = await waitFor(async () => { const seen = await seatColours(); return seen.STC?.[0] && !seen.STD[0] && { STC: seen.STC, STD: seen.STD }; }, 'later seats coloured');
+    assert.deepEqual(results.seatsLater, { STC: green, STD: untouched });
 
     // Removing the key in Settings stops the automatic codes.
     await ui(`document.querySelector('#settings-open').click()`);
@@ -594,7 +646,7 @@ app.whenReady().then(async () => {
     await ui(`document.head.append(Object.assign(document.createElement('style'), { textContent: '*{animation:none!important}' }))`);
     // A menu of its sections down the side.
     assert.deepEqual(await waitFor(() => ui(`[...document.querySelectorAll('#settings-nav button')].map((b) => b.textContent)`).then((v) => v.length && v), 'the Settings menu'),
-      ['Updates', 'Browsing', 'SMS codes', 'Orders', 'Automatiq Sync', 'Order portal', 'Appearance', 'Privacy']);
+      ['Updates', 'Browsing', 'SMS codes', 'Orders', 'Automatiq Sync', 'Order portal', 'Ticketmaster event pages', 'Appearance', 'Privacy']);
     await new Promise((resolve) => setTimeout(resolve, 400)); // let it draw before the picture
     fs.writeFileSync(path.join(outDir, 'settings.png'), (await win.webContents.capturePage()).toPNG());
     // TabSolo asks its own questions, over any dialog, and Cancel is a no.
@@ -675,6 +727,8 @@ app.whenReady().then(async () => {
     assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody tr')].map((row) => row.querySelector('.event strong').textContent + ':' + (row.querySelector('.status-pill')?.textContent ?? 'Invoiced'))`),
       ['Bad Bunny:Invoiced', 'Taylor Swift:Invoiced', 'Lakers vs Celtics:Invoiced', 'Taylor Swift:Invoiced', 'Hamilton:Problem']);
     assert.equal(await ui(`document.querySelector('#orders-table tbody tr .event strong').textContent`), 'Bad Bunny');
+    // Taylor Swift's orders carry no listing tags: their Fan badge comes from the internal notes.
+    assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody tr')].map((row) => row.querySelector('.kind-badge')?.textContent ?? '')`), ['Broker', 'Fan', 'Broker', 'Fan', 'Broker'], 'inventory type from tags or notes');
     // The portal was asked once for the whole page of orders, and its facts are on the order.
     assert.deepEqual(portalRequests.at(-1), { ids: '99999,9000,9001,9002,99998', key: 'portal-e2e-key' });
     // Confirm is offered as in the portal, and is off for an order flagged there.
@@ -731,6 +785,8 @@ app.whenReady().then(async () => {
       if (section.hidden) return null;
       return {
         title: section.querySelector('.note-summary').textContent,
+        total: section.querySelector('#order-title .note-total')?.textContent ?? null,
+        marketplace: section.querySelector('#order-rows .marketplace-pill')?.textContent ?? null,
         kind: section.querySelector('#order-title .kind-badge')?.textContent ?? null,
         seats: [...section.querySelectorAll('.seat-chip')].map((chip) => chip.textContent),
         status: section.querySelector('.status-pill').textContent,
@@ -758,7 +814,7 @@ app.whenReady().then(async () => {
     await waitFor(() => note.isVisible(), 'the note back over the page');
     fs.writeFileSync(path.join(outDir, 'order-note.png'), (await note.webContents.capturePage()).toPNG());
     assert.deepEqual(results.orderPanel, {
-      title: 'Lakers vs Celtics · Sec 112 · Row F', kind: 'Broker', seats: ['Sec112', 'RowF', 'Seats5, 6', 'Qty2'],
+      title: 'Lakers vs Celtics · Sec 112 · Row F', total: '$241.00', marketplace: 'Viagogo', kind: 'Broker', seats: ['Sec112', 'RowF', 'Seats5, 6', 'Qty2', 'Total$241.00'],
       status: 'Invoiced', issue: 'Flagged: Seats split across rows. Clear the flag in the portal to confirm.',
       rows: {
         'Order #': '700000001', 'Send to': 'buyer@example.com',

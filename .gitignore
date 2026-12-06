@@ -7,3 +7,7 @@ server/.wrangler/
 server/.dev.vars
 server/.secrets.local
 .local.env
+
+# Local agent + skill tooling, not part of the app
+.claude/
+skills-lock.json

@@ -54,6 +54,7 @@ instrumentIpc(ipcMain, () => telemetryClient);
 const { parseSheetURL, csvExportURL, viewURL, isSheetsURL, sheetListURL, parseSheetList } = require('./sheets');
 const sync = require('./sync');
 const portal = require('./portal');
+const discovery = require('./discovery');
 const { execFile, execFileSync } = require('node:child_process');
 
 // Scrub the automation tells out of the UA and client hints before any session is created. Electron's
@@ -329,6 +330,55 @@ const portalWarning = () => (portal.portalInClear(portalSettings.url)
 const netFetch = (url, options) => net.fetch(url, options);
 const syncBaseURL = () => process.env.TABSOLO_SYNC_URL || sync.SYNC_BASE_URL;
 
+// ---------- Ticketmaster Discovery (optional) ----------
+//
+// With a Discovery API key, an order opens on its event page instead of a search page where the rep
+// picks the night. The key is typed in Settings → Orders and encrypted like the portal key;
+// DISCOVERY_API in .env.local is the development fallback.
+let discoveryKey = '';
+
+async function loadDiscoveryKey() {
+  try {
+    const stored = JSON.parse(fs.readFileSync(dataPath('discovery.json'), 'utf8'));
+    discoveryKey = stored.key ? (await safeStorage.decryptStringAsync(Buffer.from(stored.key, 'base64'))).result : '';
+  } catch {
+    discoveryKey = '';
+  }
+}
+const activeDiscoveryKey = () => discoveryKey || process.env.DISCOVERY_API || '';
+const discoveryInfo = () => ({ hasKey: Boolean(discoveryKey), source: discoveryKey ? 'settings' : process.env.DISCOVERY_API ? 'env' : 'none' });
+
+/** Body: { key } to save, { clear: true } to forget it. */
+async function saveDiscoveryKey(input) {
+  if (input?.clear) discoveryKey = '';
+  else if (typeof input?.key === 'string' && input.key.trim()) discoveryKey = input.key.trim();
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+    writeData('discovery.json', {});
+    return { ...discoveryInfo(), warning: 'Your system keychain is unavailable, so the key is kept only until TabSolo quits.' };
+  }
+  writeData('discovery.json', { key: discoveryKey ? (await safeStorage.encryptStringAsync(discoveryKey)).toString('base64') : '' });
+  return discoveryInfo();
+}
+
+const eventPageCache = new Map(); // order id → event page URL, or null when Discovery had no single answer
+/**
+ * The page to open for an order: a page the order already names, else the one Discovery finds for
+ * its name, date and venue, else the Ticketmaster search. Looked up once per order.
+ */
+async function eventPageURL(event) {
+  const search = sync.eventSearchURL(event);
+  if (!search || !search.startsWith('https://www.ticketmaster.com/search?')) return search; // a known page, or no name to search
+  const key = activeDiscoveryKey();
+  if (!key) return search;
+  const id = String(event.orderId ?? '');
+  if (!id || !eventPageCache.has(id)) {
+    const found = await discovery.findEventURL(netFetch, key, event).catch((error) => { notify(`Event lookup failed: ${error.message}`); return null; });
+    if (id) eventPageCache.set(id, found?.url ?? null);
+    return found?.url ?? search;
+  }
+  return eventPageCache.get(id) ?? search;
+}
+
 /**
  * The side panel's order: Automatiq's own record (with customer and transfers) and the portal's
  * additions, asked for together so the panel waits for the slower one, not both in turn.
@@ -441,11 +491,10 @@ const orderOnTab = (tab) => {
 };
 
 /** Auto-open: a tab on the new invoiced order's event page (a Ticketmaster search when the page isn't known). */
-function openOrderTab(order) {
+async function openOrderTab(order) {
   const event = orderToEvent(order);
-  const direct = /^https:\/\//i.test(order.event_url ?? '') ? order.event_url : null;
-  const url = direct ?? sync.eventSearchURL(event);
-  if (!url) return;
+  const url = await eventPageURL(event);
+  if (!url || mode !== 'browser') return;
   const tab = createTab({ url });
   setNote(tab, sync.eventSearchNote(event));
   tabOrderPayload.set(tab, order);
@@ -1640,7 +1689,7 @@ function createView(tab) {
     try {
       const { body, base64Encoded } = await contents.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
       const text = base64Encoded ? Buffer.from(body, 'base64').toString() : body;
-      if (text.startsWith('{')) { addFacets(prices, JSON.parse(text)); await paint(); }
+      if (text.startsWith('{')) { addFacets(prices, JSON.parse(text), text); await paint(); }
     } catch {} // the page moved on, or the response wasn't the data expected
     // Standard-sale prices are binary: read them from the page once it has taken this response in.
     if (!prices.standard) return;
@@ -3794,9 +3843,9 @@ const commands = {
   moreMenu: () => showMoreMenu(),
   hardReset: () => confirmHardReset(),
   // Opens the event's Ticketmaster search in a new tab.
-  searchEvent: (_tab, event) => {
-    const url = sync.eventSearchURL(event);
-    if (!url) return;
+  searchEvent: async (_tab, event) => {
+    const url = await eventPageURL(event ?? {});
+    if (!url || mode !== 'browser') return;
     // The window asks for the profile first; the tab opens straight in that profile's session.
     const tab = createTab({ url, profileId: event?.profileId ?? null });
     setNote(tab, sync.eventSearchNote(event));
@@ -4040,7 +4089,7 @@ async function openSeatMatchTestFlow(payload) {
   if (!payload?.eventName) return { error: 'Enter an event name.' };
   const fakeOrder = fakeOrderFromTestPayload(payload);
   const event = orderToEvent(fakeOrder);
-  const url = sync.eventSearchURL(event);
+  const url = await eventPageURL(event);
   if (!url) return { error: 'Could not build a Ticketmaster search URL (event name required).' };
   const tab = createTab({ url, select: true });
   setNote(tab, sync.eventSearchNote(event));
@@ -4151,6 +4200,9 @@ ipcMain.handle('portal:test', async () => {
   const result = await portal.fetchPortalOrders(netFetch, portalSettings, [1]);
   return result.error ? { error: result.error } : { ok: true, warning: portalWarning() };
 });
+ipcMain.handle('discovery:get-settings', () => discoveryInfo());
+ipcMain.handle('discovery:save-settings', (_event, input) => saveDiscoveryKey(input));
+ipcMain.handle('discovery:test', () => discovery.checkKey(netFetch, activeDiscoveryKey()));
 ipcMain.handle('orders:list', (_event, params) => listSyncOrders(params ?? {}));
 ipcMain.handle('orders:detail', (_event, id) => orderDetail(id));
 ipcMain.handle('orders:confirm', (_event, id) => sync.confirmOrder(netFetch, activeSyncCredentials(), id, syncBaseURL()));
@@ -4679,7 +4731,7 @@ app.whenReady().then(async () => {
   }
   clockZone = null;
   await restoreWindowsClock();
-  await Promise.all([loadProfiles(), loadSyncCredentials(), loadPortalSettings(), loadTextChestKey()]);
+  await Promise.all([loadProfiles(), loadSyncCredentials(), loadPortalSettings(), loadDiscoveryKey(), loadTextChestKey()]);
   // Only with the accounts loaded: an unreadable profiles file must never look like "no accounts".
   if (profiles.length > 0) await removeOrphanPartitions();
   createWindow();

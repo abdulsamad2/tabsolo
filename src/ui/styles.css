@@ -992,6 +992,7 @@ body.order-note .note-head {
 body.order-note { border-radius: 10px; }
 #order-title { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .note-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.note-total { flex: none; font-variant-numeric: tabular-nums; }
 .status-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--subtle); }
 .status-dot.s-invoiced { background: #f59f00; }
 .status-dot.s-problem, .status-dot.s-delivery_problem { background: var(--burn); }
