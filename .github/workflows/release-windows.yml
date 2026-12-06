@@ -23,7 +23,10 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: npm run dist:win
+      - run: npm run build:icon
+      # --publish never: this workflow uploads explicitly below, so electron-builder must not try to
+      # auto-publish (CI detection otherwise triggers it and fails without a token).
+      - run: npx electron-builder --win --publish never
       - name: Attach Windows build to the release
         shell: bash
         env:
