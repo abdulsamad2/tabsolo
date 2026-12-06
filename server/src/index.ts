@@ -30,6 +30,7 @@
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { findBillingIdentity } from './billing-identity';
 
 type Env = {
   DB: D1Database;
@@ -263,10 +264,10 @@ const planFor = (seats: number) => (seats > 1 ? 'team' : 'solo');
 const RENEWAL_SLACK_MS = 3 * 24 * 3600_000;
 const LICENSE_KEY = /^TS(-[A-Z2-9]{4}){3}$/;
 
-async function polar(env: Env, path: string, body: unknown): Promise<any> {
+async function polar(env: Env, path: string, body: unknown, version?: string): Promise<any> {
   const res = await fetch(env.POLAR_API + path, {
     method: 'POST',
-    headers: { authorization: `Bearer ${env.POLAR_ACCESS_TOKEN}`, 'content-type': 'application/json' },
+    headers: { authorization: `Bearer ${env.POLAR_ACCESS_TOKEN}`, 'content-type': 'application/json', ...(version && { 'polar-version': version }) },
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`Polar ${path} ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -314,6 +315,34 @@ app.post('/admin/portal', async (c) => {
   if (!license?.polar_customer_id) return c.json({ ok: false, error: 'no_subscription' }, 404);
   const session = await polar(c.env, '/v1/customer-sessions/', { customer_id: license.polar_customer_id, return_url: body.returnUrl });
   return c.json({ ok: true, url: session.customer_portal_url });
+});
+
+app.post('/admin/billing-session', async (c) => {
+  const bad = requireAdmin(c); if (bad) return bad;
+  const body: { key?: unknown; email?: unknown; inspect?: unknown } = await c.req.json().catch(() => ({}));
+  if (typeof body.key !== 'string' || typeof body.email !== 'string' || !LICENSE_KEY.test(body.key) ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email) || (body.inspect !== undefined && typeof body.inspect !== 'boolean')) {
+    return badRequest('valid key and email required');
+  }
+  if (billingOff(c.env)) return c.json({ ok: false, error: 'billing_unavailable' }, 503);
+  const license = await c.env.DB.prepare('SELECT polar_customer_id FROM licenses WHERE key = ? AND polar_subscription_id IS NOT NULL')
+    .bind(body.key).first<{ polar_customer_id: string | null }>();
+  if (!license?.polar_customer_id) return c.json({ ok: false, error: 'no_subscription' }, 404);
+  const get = async <T>(path: string): Promise<T> => {
+    const response = await fetch(c.env.POLAR_API + path, {
+      headers: { authorization: `Bearer ${c.env.POLAR_ACCESS_TOKEN}`, 'polar-version': '2026-10' },
+    });
+    if (!response.ok) throw new Error(`Polar ${path.split('?')[0]} ${response.status}`);
+    return response.json() as Promise<T>;
+  };
+  const identity = await findBillingIdentity(get, license.polar_customer_id, body.email);
+  if (!identity) return c.json({ ok: false, error: 'billing_identity_not_found' }, 403);
+  if (body.inspect) return c.json({ ok: true });
+  const session: { token: string; expires_at: string } = await polar(c.env, '/v1/customer-sessions/', {
+    customer_id: identity.customerId,
+    ...(identity.memberId && { member_id: identity.memberId }),
+  }, '2026-10');
+  return c.json({ ok: true, token: session.token, expires_at: session.expires_at });
 });
 
 // A coupon the customer types at Polar's checkout. Body: { code, percent, months, uses }.
