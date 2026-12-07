@@ -31,9 +31,10 @@ exports.default = async function afterPack(context) {
     [FuseV1Options.RunAsNode]: false,
     [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
     [FuseV1Options.EnableNodeCliInspectArguments]: false,
-    // Only load app code from the asar, and refuse it if the asar was edited after signing.
+    // Load app code only from the asar, not an unpacked directory swapped in beside it.
+    // (Embedded asar integrity validation is left off: it can block launch on a platform that
+    // mishandles the embedded hash, and it couldn't be verified on Windows from here.)
     [FuseV1Options.OnlyLoadAppFromAsar]: true,
-    [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
     // Cookies on disk are encrypted with the OS keychain rather than stored in the clear.
     [FuseV1Options.EnableCookieEncryption]: true,
   });
