@@ -38,6 +38,7 @@ const { requestVia } = require('./request');
 const { pathToFileURL } = require('node:url');
 const { ACTIONS, DEFAULT_BY_ID, resolveAccelerators } = require('./shortcuts');
 const { buildSeatMatchScript } = require('./seat-match-script');
+const { orderEvent, pageEvent, sameEvent, orderForPage, PAGE_EVENT_SCRIPT } = require('./event-match');
 const { newPrices, addFacets, addStandard, STANDARD_PRICE_READER, buildSeatPriceScript } = require('./seat-prices');
 const { buildRecorderScript } = require('./recorder-script');
 const { buildReplayerScript } = require('./replayer-script');
@@ -168,7 +169,7 @@ const TAB_COLORS = [
 ].map(([name, hex]) => ({ name, hex }));
 
 let win = null;
-let orderNote = null; // the order note: a small frameless window over the page that the UI opens and fills in
+const orderNotes = new Map(); // the order notes, by the name the UI gave each: small frameless windows over the page that it opens and fills in, one per order on screen
 const ORDER_NOTE_WIDTH = 300;
 let overlayOpen = false;
 let config = loadConfig();
@@ -568,8 +569,8 @@ setInterval(async () => {
   if (key !== seatStatusSent) { seatStatusSent = key; win?.webContents.send('seat-status', status); }
 }, 1000);
 
-ipcMain.on('order:pin', (_event, order) => {
-  pinnedSeatOrder = order && typeof order === 'object' ? order : null;
+ipcMain.on('order:pin', (_event, orders) => {
+  pinnedSeatOrders = Array.isArray(orders) ? orders.filter((order) => order && typeof order === 'object') : [];
   for (const tab of tabs) maybeInjectSeatMatcher(tab, tab.view?.webContents.getURL());
 });
 ipcMain.on('orders:test-alarm', () => orderAlert('TabSolo order alarm', 'This is how a new order is announced.'));
@@ -1530,27 +1531,56 @@ function inSeatWorld(contents, code) {
 // live order record into an attacker's origin on a redirect chain. Real event pages put the event's
 // name first (/ali-siddiq-…-12-11-2026/event/0D00…), so one name segment may come before /event/.
 const TICKETMASTER_EVENT = /^https:\/\/(www\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\/([^/?#]+\/)?(event|resale|exchange|t)\//i;
-// The order pinned in the window: its section and row are marked on any tab showing its event.
-let pinnedSeatOrder = null;
-const eventIdOf = (url) => /\/event\/([^/?#]+)/i.exec(String(url ?? ''))?.[1]?.toUpperCase() ?? null;
+// The orders pinned in the window, newest first: each one's section and row are marked on the page of its own event.
+let pinnedSeatOrders = [];
+const seatOrderId = (order) => String(order?.order_id ?? order?.orderId ?? '');
+// Takes an order's marks off the page, so the next order (or the same one again) starts clean.
+const SEAT_CLEAR = 'window.__fleetSeatTeardown?.(); window.__fleetSeatMatch = null;';
 
-function maybeInjectSeatMatcher(tab, url) {
+/**
+ * Marks an order's section and row on this tab's Ticketmaster page, but only the order whose event
+ * the page is (event-match.js): with several orders open, a section and row alone say nothing about
+ * which show they belong to. A page that is no open order's event is left, or made, unmarked.
+ */
+async function maybeInjectSeatMatcher(tab, url) {
   if (!url || !TICKETMASTER_EVENT.test(url)) return;
-  // A tab's own order first; else the pinned order, when this page is its event (or, its event page
-  // unknown, when this is the tab in front, where the rep is working it).
-  const pinnedId = eventIdOf(pinnedSeatOrder?.event_url);
-  // The saved event link can name another listing of the same show (presale, a redirect): when no tab
-  // shows that exact event, the tab in front is where the rep is working the order.
-  const exactTab = pinnedId && tabs.some((t) => eventIdOf(t.view?.webContents.getURL()) === pinnedId);
-  const pinnedFits = pinnedSeatOrder && (exactTab ? eventIdOf(url) === pinnedId : tab === selectedTab());
-  const payload = tabOrderPayload.get(tab) ?? (pinnedFits ? pinnedSeatOrder : null);
-  if (!payload) return;
+  const contents = tab.view?.webContents;
+  if (!contents || contents.isDestroyed()) return;
+  // The tab's own order first, then the one whose event was last opened in this tab from its note
+  // (two orders can be for one event), then the pinned ones, newest first.
+  const own = tabOrderPayload.get(tab);
+  const pinned = [...pinnedSeatOrders].sort((a, b) => Number(seatOrderId(b) === tab.workingOrder) - Number(seatOrderId(a) === tab.workingOrder));
+  const orders = [own, ...pinned].filter(Boolean);
+  if (!orders.length) {
+    // The order that was marked here is closed: its marks go with it.
+    if (tab.seatMatchOn) { tab.seatMatchOn = false; inSeatWorld(contents, SEAT_CLEAR); }
+    return;
+  }
+  // The page says which event it is once its HTML is in. Only the newest decision for a tab counts.
+  const run = tab.seatMatchRun = (tab.seatMatchRun ?? 0) + 1;
+  const read = await inSeatWorld(contents, PAGE_EVENT_SCRIPT);
+  if (run !== tab.seatMatchRun || contents.isDestroyed()) return;
+  // A page that could not be read (still loading, or gone) is known by the event id in its address alone.
+  const page = pageEvent(read) ?? pageEvent({ path: url });
+  const payload = orderForPage(orders, page);
+  if (!payload) {
+    // Not the event of any order here: nothing is marked, and the tab's own order says why on its note.
+    const verdict = own && sameEvent(orderEvent(own), page);
+    const text = verdict === 'no'
+      ? `Not this order's event: this page is ${page.name || 'another event'}${page.date ? ` on ${page.date}` : ''}. Sec ${own.section || '?'} Row ${own.row || '?'} is not marked here.`
+      : 'Could not confirm this page is the order\'s event, so no seats are marked. Open the event from the order\'s note.';
+    tab.seatMatchSending = null;
+    tab.seatMatchOn = false;
+    inSeatWorld(contents, `${SEAT_CLEAR} window.__fleetSeatStatus = ${JSON.stringify(own ? { orderId: seatOrderId(own), text, tone: '#ff9f0a' } : null)};`);
+    return;
+  }
   const script = buildSeatMatchScript(payload);
   // Isolated world: the page shares the DOM but can't read the order or see this script. One send waits
   // at a time (a loading page holds it back); the script itself skips an order it already shows.
   if (tab.seatMatchSending === script) return;
   tab.seatMatchSending = script;
-  inSeatWorld(tab.view.webContents, script)
+  tab.seatMatchOn = true;
+  inSeatWorld(contents, script)
     .finally(() => { if (tab.seatMatchSending === script) tab.seatMatchSending = null; });
 }
 
@@ -1712,6 +1742,8 @@ function createView(tab) {
   contents.on('did-start-navigation', (details) => {
     if (current() && details.isMainFrame && !details.isSameDocument && details.url !== 'about:blank') tab.pendingURL = details.url;
   });
+  // The page's own event data is in once its HTML is: the seat finder then decides again with it.
+  contents.on('dom-ready', () => { if (current()) maybeInjectSeatMatcher(tab, contents.getURL()); });
   contents.on('did-navigate', (_event, url) => {
     if (!current()) return;
     tab.pendingURL = null;
@@ -3363,7 +3395,7 @@ function selectedTab() {
 function selectTab(id) {
   selectedId = id;
   const tab = selectedTab();
-  if (tab && pinnedSeatOrder) maybeInjectSeatMatcher(tab, tab.view?.webContents.getURL());
+  if (tab && pinnedSeatOrders.length) maybeInjectSeatMatcher(tab, tab.view?.webContents.getURL());
   if (tab) tab.timerDone = false;
   showSelected();
   // Background tabs stay muted; the active tab unmutes. Toggle only shifts audio, never navigates.
@@ -3930,6 +3962,8 @@ const commands = {
   back: (tab) => tab.view.webContents.navigationHistory.goBack(),
   forward: (tab) => tab.view.webContents.navigationHistory.goForward(),
   navigate: (tab, input) => loadInTab(tab, input),
+  // An order's event, from its note, in this tab. Where two orders are for the same event, the one opened here is the one marked.
+  openOrderEvent: (tab, { url, orderId } = {}) => { tab.workingOrder = String(orderId ?? ''); loadInTab(tab, url); },
   screenshot: (tab) => screenshot(tab).catch((error) => dialog.showErrorBox('Screenshot failed', error.message)),
 };
 
@@ -4063,6 +4097,7 @@ function fakeOrderFromTestPayload(payload) {
     quantity: payload?.quantity ?? null,
     order_id: `TEST-${Date.now()}`,
     autoClick: Boolean(payload?.autoClick),
+    anyEvent: true, // a test order has no event of its own: it is tried on whatever page is in front
   };
 }
 
@@ -4261,12 +4296,13 @@ ipcMain.handle('shortcuts:set', (_event, { id, accelerator }) => {
   return { ok: true, current: currentAccelerators() };
 });
 ipcMain.handle('shortcuts:reset', () => { saveShortcutOverrides({}); return { ok: true, current: currentAccelerators() }; });
-// The order note is as tall as what it shows, up to most of the window. A height of 0 puts it away.
-ipcMain.on('order-note', (_event, height) => {
-  if (!win || !orderNote || orderNote.isDestroyed()) return;
-  if (!(height > 0)) return orderNote.hide();
-  orderNote.setContentSize(orderNote.getContentSize()[0], Math.round(Math.min(height, win.getContentSize()[1] * 0.8)));
-  if (!orderNote.isVisible()) orderNote.showInactive(); // without taking the keyboard from the page
+// An order note is as tall as what it shows, up to most of the window. A height of 0 puts it away.
+ipcMain.on('order-note', (_event, name, height) => {
+  const note = orderNotes.get(name);
+  if (!win || !note || note.isDestroyed()) return;
+  if (!(height > 0)) return note.hide();
+  note.setContentSize(note.getContentSize()[0], Math.round(Math.min(height, win.getContentSize()[1] * 0.8)));
+  if (!note.isVisible()) note.showInactive(); // without taking the keyboard from the page
 });
 ipcMain.on('overlay', (_event, open) => {
   overlayOpen = Boolean(open);
@@ -4539,17 +4575,21 @@ function createWindow() {
   win.on('closed', () => {
     win = null;
   });
-  // The chrome UI is local and never navigates. The one window it opens is the order note: a small
-  // blank window that floats over the page, which the UI fills in itself (see renderOrderNote in app.js).
-  win.webContents.setWindowOpenHandler(({ url, frameName }) => (url === 'about:blank' && frameName === 'order-note'
+  // The chrome UI is local and never navigates. The only windows it opens are the order notes: small
+  // blank windows that float over the page, which the UI fills in itself (see renderOrderNote in app.js).
+  win.webContents.setWindowOpenHandler(({ url, frameName }) => (url === 'about:blank' && /^order-note-\d+$/.test(frameName)
     ? { action: 'allow', overrideBrowserWindowOptions: { parent: win, show: false, frame: false, width: ORDER_NOTE_WIDTH, height: 200, minWidth: 220, minHeight: 30, skipTaskbar: true, minimizable: false, maximizable: false, fullscreenable: false } }
     : { action: 'deny' }));
-  win.webContents.on('did-create-window', (note) => {
-    orderNote = note;
-    // It starts at the top right of the page; after that it stays where it is dragged.
+  win.webContents.on('did-create-window', (note, { frameName }) => {
+    orderNotes.set(frameName, note);
+    // The first starts at the top right of the page and each further one to the left of the one
+    // before, so two orders show side by side; after that a note stays where it is dragged.
     const page = win.getContentBounds();
-    note.setPosition(page.x + page.width - ORDER_NOTE_WIDTH - 24, page.y + insets.top + 16);
-    note.on('closed', () => { if (orderNote === note) orderNote = null; });
+    const index = Number(frameName.split('-').pop());
+    const x = page.x + page.width - ORDER_NOTE_WIDTH - 24 - index * (ORDER_NOTE_WIDTH + 12);
+    // Past what fits across the page they overlap at its left edge, each a step lower so every title bar shows.
+    note.setPosition(Math.max(page.x + 8, x), page.y + insets.top + 16 + (x < page.x + 8 ? index * 32 : 0));
+    note.on('closed', () => { if (orderNotes.get(frameName) === note) orderNotes.delete(frameName); });
   });
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   // Bugs in the app's own interface. Tabs are separate web contents, so websites' errors never come through here.

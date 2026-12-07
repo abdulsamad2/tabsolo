@@ -1774,28 +1774,55 @@ $('#sync-test').addEventListener('click', async () => {
 // the note asks for the order only then; without it, every ORDER_REFRESH_MS (two requests each time).
 const ORDER_REFRESH_MS = 30000;
 const orderSection = $('#order-section');
-let orderNote; // the note's window, opened the first time a tab with an order is shown; null if it can't open
-let orderShown = 0; // the note's height as main was last told, 0 while the order is not on screen
+// Every order on screen has a note of its own, so opening a second order never takes the first one's
+// note away. The first note uses the section from the page, each further one a copy of it as it started.
+const orderTemplate = orderSection.cloneNode(true);
+const orderHome = orderSection.parentElement;
+// { section, name, win, shown, order }. win: the note's window, opened the first time it shows an order;
+// null if it can't open. shown: its height as main was last told, 0 while it is not on screen.
+// order: the order it shows now, null while it is free for the next one.
+const noteSlots = [];
 
-/** The note's window with the order moved into it. Null if it can't open: the order then stays at the top of the side panel. */
-function orderNoteWindow() {
-  if (orderNote === null || (orderNote && !orderNote.closed)) return orderNote;
-  // A blank window keeps this page's origin, so the order is drawn into it from here.
-  orderNote = window.open('about:blank', 'order-note');
-  if (!orderNote) return null;
-  orderShown = 0; // a new window starts hidden, so it is told its height once styled
-  const sheet = Object.assign(orderNote.document.createElement('link'), { rel: 'stylesheet', href: new URL('styles.css', location.href).href });
-  sheet.addEventListener('load', renderOrderNote); // the note is shown once it is styled: only then can it be measured
-  orderNote.document.title = 'Order';
-  orderNote.document.head.append(sheet);
-  orderNote.document.body.className = 'order-note';
-  orderNote.document.body.append(orderSection);
-  return orderNote;
+/** The note showing this order: its own, else one that is free, else a new one. */
+function noteSlotFor(order) {
+  let slot = noteSlots.find((s) => s.order && String(s.order.id) === String(order.id)) ?? noteSlots.find((s) => !s.order);
+  if (!slot) {
+    slot = { section: noteSlots.length ? orderTemplate.cloneNode(true) : orderSection, name: `order-note-${noteSlots.length}`, win: undefined, shown: 0, order: null };
+    slot.section.addEventListener('click', (event) => onNoteClick(slot, event));
+    noteSlots.push(slot);
+  }
+  slot.order = order;
+  return slot;
 }
-// An order clicked on the Orders page is pinned: the note shows it over every tab until its × is
-// pressed, so its event can be opened in whichever tab is in front. Otherwise the note shows the tab's own order.
-let pinnedOrder = null;
-const heldOrder = () => (state.mode === 'browser' && (pinnedOrder ?? selectedTab()?.order)) || null;
+
+/** The note's window with its order moved into it. Null if it can't open: the order then stays at the top of the side panel. */
+function orderNoteWindow(slot) {
+  if (slot.win === null || (slot.win && !slot.win.closed)) return slot.win;
+  // A blank window keeps this page's origin, so the order is drawn into it from here.
+  slot.win = window.open('about:blank', slot.name);
+  if (!slot.win) {
+    if (!slot.section.isConnected) orderHome.prepend(slot.section);
+    return null;
+  }
+  slot.shown = 0; // a new window starts hidden, so it is told its height once styled
+  const sheet = Object.assign(slot.win.document.createElement('link'), { rel: 'stylesheet', href: new URL('styles.css', location.href).href });
+  sheet.addEventListener('load', renderOrderNote); // the note is shown once it is styled: only then can it be measured
+  slot.win.document.title = 'Order';
+  slot.win.document.head.append(sheet);
+  slot.win.document.body.className = 'order-note';
+  slot.win.document.body.append(slot.section);
+  return slot.win;
+}
+// An order clicked on the Orders page is pinned: its note stays over every tab until its × is pressed,
+// so its event can be opened in whichever tab is in front. A tab's own order has a note while that tab is in front.
+let pinnedOrders = []; // oldest first
+const isPinned = (id) => pinnedOrders.some((order) => String(order.id) === String(id));
+/** The orders with a note on screen: every pinned one, then the order of the tab in front when it isn't one of them. */
+function heldOrders() {
+  if (state.mode !== 'browser') return [];
+  const own = selectedTab()?.order;
+  return own && !isPinned(own.id) ? [...pinnedOrders, own] : pinnedOrders;
+}
 const orderDetails = new Map(); // Automatiq order id -> what orders:detail last answered
 const ordersBusy = new Set();
 
@@ -1813,8 +1840,8 @@ async function refreshOrder(id) {
   renderOrderNote();
 }
 setInterval(() => {
-  const order = heldOrder();
-  if (order && orderShown && !document.hidden && !ordersKept()) refreshOrder(order.id);
+  if (document.hidden || ordersKept()) return;
+  for (const slot of noteSlots) if (slot.order && slot.shown) refreshOrder(slot.order.id);
 }, ORDER_REFRESH_MS);
 
 const filled = (value) => value !== null && value !== undefined && value !== '';
@@ -1841,40 +1868,56 @@ const kindBadge = (order) => {
   return kind ? Object.assign(document.createElement('span'), { className: `kind-badge k-${kind.key}`, textContent: kind.label, title: `${kind.label} inventory` }) : '';
 };
 
-/** Shows the selected tab's order on the note, or puts the note away when the tab has none. */
-// The pinned order goes to main too, which marks its section and row on the tab showing its event.
-let pinSent = '';
-function sendPinnedOrder() {
-  const order = pinnedOrder && { ...pinnedOrder, ...orderDetails.get(String(pinnedOrder.id))?.order };
-  const key = order ? JSON.stringify([order.id, order.event_url, order.section, order.row, order.low_seat, order.high_seat]) : '';
+// The pinned orders go to main too, which marks each one's section and row on the tab showing its event.
+// Newest first: where two of them could both go on a page, main marks the one opened last.
+let pinSent = '[]';
+function sendPinnedOrders() {
+  const orders = pinnedOrders.map((order) => ({ ...order, ...orderDetails.get(String(order.id))?.order })).reverse();
+  const key = JSON.stringify(orders.map((order) => [order.id, order.event_url, order.section, order.row, order.low_seat, order.high_seat]));
   if (key === pinSent) return;
   pinSent = key;
-  window.fleet.pinOrder(order ? JSON.parse(JSON.stringify(order)) : null);
+  window.fleet.pinOrder(JSON.parse(JSON.stringify(orders)));
 }
 
-function renderOrderNote() {
-  sendPinnedOrder();
-  const held = heldOrder();
-  orderSection.hidden = !held;
-  $in('#order-unpin').hidden = !pinnedOrder;
-  if (held) drawOrder(held);
-  else delete orderSection.dataset.order;
-  // A dialog or the Orders page covers the tab, so the tab's note steps aside with it.
-  const note = held && !MODALS.some((selector) => !$(selector).hidden) ? orderNoteWindow() : null;
-  let height = 0;
-  if (note?.document.styleSheets.length) {
-    note.document.documentElement.dataset.theme = document.documentElement.dataset.theme;
-    // As tall as what it shows (main keeps it inside the window); folded, as tall as its title.
-    const rows = $in('#order-rows');
-    height = Math.ceil($in('.note-head').getBoundingClientRect().height + (rows.hidden ? 0 : rows.scrollHeight));
-  } else if (held && orderNote === null) {
-    height = 1; // no note window: the order is at the top of the side panel
-  }
-  if (height === orderShown) return;
-  orderShown = height;
-  if (orderNote) window.fleet.showOrderNote(height);
+/** Tells main how tall a note is now; 0 puts it away. */
+function showNote(slot, height) {
+  if (height === slot.shown) return;
+  slot.shown = height;
+  if (slot.win) window.fleet.showOrderNote(slot.name, height);
 }
-const $in = (selector) => orderSection.querySelector(selector);
+
+/** Gives every order on screen its note, and puts away the note of an order that is no longer held. */
+function renderOrderNote() {
+  sendPinnedOrders();
+  const held = heldOrders();
+  for (const slot of noteSlots) {
+    if (!slot.order || held.some((order) => String(order.id) === String(slot.order.id))) continue;
+    slot.order = null;
+    slot.section.hidden = true;
+    delete slot.section.dataset.order;
+    showNote(slot, 0);
+  }
+  // A dialog or the Orders page covers the tab, so the tab's notes step aside with it.
+  const covered = MODALS.some((selector) => !$(selector).hidden);
+  for (const order of held) {
+    const slot = noteSlotFor(order);
+    const { section } = slot;
+    section.hidden = false;
+    section.querySelector('#order-unpin').hidden = !isPinned(order.id);
+    drawOrder(slot);
+    const note = covered ? null : orderNoteWindow(slot);
+    let height = 0;
+    if (note?.document.styleSheets.length) {
+      note.document.documentElement.dataset.theme = document.documentElement.dataset.theme;
+      // As tall as what it shows (main keeps it inside the window); folded, as tall as its title.
+      const rows = section.querySelector('#order-rows');
+      height = Math.ceil(section.querySelector('.note-head').getBoundingClientRect().height + (rows.hidden ? 0 : rows.scrollHeight));
+    } else if (slot.win === null) {
+      height = 1; // no note window: the order is at the top of the side panel
+    }
+    showNote(slot, height);
+  }
+}
 
 // ---------- How long an order takes ----------
 // The clock starts when a rep opens an order and stops when it's confirmed or marked Done (kept in main).
@@ -1893,7 +1936,7 @@ function orderClock(times) {
   return span;
 }
 setInterval(() => {
-  for (const el of new Set([...document.querySelectorAll('.order-clock:not([data-done])'), ...orderSection.querySelectorAll('.order-clock:not([data-done])')])) {
+  for (const el of new Set([document, ...noteSlots.map((slot) => slot.section)].flatMap((root) => [...root.querySelectorAll('.order-clock:not([data-done])')]))) {
     el.textContent = `⏱ ${took(Date.now() - Number(el.dataset.started))}`;
   }
 }, 1000);
@@ -1902,8 +1945,8 @@ function startOrderClock(order) {
   if (order && (order.localStatus ?? 'new') === 'new' && !orderTimes.get(String(order.id))?.startedAt) window.fleet.setOrderStatus(order.id, 'working');
 }
 
-function drawOrder(held) {
-  const section = orderSection;
+function drawOrder(slot) {
+  const { section, order: held } = slot;
   const latest = orderDetails.get(String(held.id));
   // Coming to an order's tab asks for it afresh: what was kept from last time only fills the wait.
   if (!latest || section.dataset.order !== String(held.id)) refreshOrder(held.id);
@@ -1917,7 +1960,7 @@ function drawOrder(held) {
   const el = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 
   // The title bar is the whole note when folded, so it says what the order is at a glance.
-  $in('#order-title').replaceChildren(
+  section.querySelector('#order-title').replaceChildren(
     el('span', { className: `status-dot s-${order.status ?? 'unknown'}`, title: titleCase(order.status ?? '') }),
     el('span', { className: 'note-summary', title: `Order #${order.order_id ?? order.id ?? ''}`, textContent: [order.event_name ?? `#${order.order_id ?? order.id ?? ''}`, order.section && `Sec ${order.section}`, order.row && `Row ${order.row}`].filter(Boolean).join(' · ') }),
     // The price stays in view when the note is folded to its title.
@@ -1969,7 +2012,7 @@ function drawOrder(held) {
   }
   const problem = latest?.error ?? latest?.portalError;
   if (problem) rows.push(el('p', { className: 'hint', textContent: problem }));
-  $in('#order-rows').replaceChildren(...rows);
+  section.querySelector('#order-rows').replaceChildren(...rows);
   showSeatStatus();
 }
 
@@ -1977,14 +2020,15 @@ function drawOrder(held) {
 // on the page.
 let seatStatus = null;
 function showSeatStatus() {
-  const line = $in('#order-seat-status');
-  if (!line) return;
-  const held = heldOrder();
-  const mine = seatStatus && held && String(seatStatus.orderId) === String(held.order_id ?? held.id);
-  line.hidden = !mine;
-  if (!mine) return;
-  line.textContent = seatStatus.text;
-  line.style.setProperty('--tone', seatStatus.tone);
+  for (const { section, order: held } of noteSlots) {
+    const line = section.querySelector('#order-seat-status');
+    if (!line) continue;
+    const mine = seatStatus && held && String(seatStatus.orderId) === String(held.order_id ?? held.id);
+    line.hidden = !mine;
+    if (!mine) continue;
+    line.textContent = seatStatus.text;
+    line.style.setProperty('--tone', seatStatus.tone);
+  }
 }
 window.fleet.onSeatStatus((status) => {
   seatStatus = status;
@@ -1992,12 +2036,13 @@ window.fleet.onSeatStatus((status) => {
   renderOrderNote(); // the note is as tall as what it shows
 });
 
-orderSection.addEventListener('click', (event) => {
+function onNoteClick(slot, event) {
   const button = event.target.closest('button[data-action]');
-  if (!button) return;
+  const held = slot.order;
+  if (!button || !held) return;
   const { action, value, label } = button.dataset;
   if (action === 'fold') {
-    const rows = $in('#order-rows');
+    const rows = slot.section.querySelector('#order-rows');
     rows.hidden = !rows.hidden;
     button.textContent = rows.hidden ? '▸' : '▾';
     button.setAttribute('aria-expanded', String(!rows.hidden));
@@ -2006,17 +2051,16 @@ orderSection.addEventListener('click', (event) => {
     command('copy', undefined, value);
     showNotice(`Copied ${label}.`);
   } else if (action === 'open-event') {
-    command('navigate', undefined, value);
+    command('openOrderEvent', undefined, { url: value, orderId: held.order_id ?? held.id });
   } else if (action === 'unpin') {
-    pinnedOrder = null;
+    pinnedOrders = pinnedOrders.filter((order) => String(order.id) !== String(held.id));
     renderOrderNote();
   } else if (action === 'refresh-order') {
-    refreshOrder(heldOrder()?.id);
+    refreshOrder(held.id);
   } else if (action === 'confirm-order') {
-    const held = heldOrder();
-    if (held) confirmOrder({ ...held, ...orderDetails.get(String(held.id))?.order });
+    confirmOrder({ ...held, ...orderDetails.get(String(held.id))?.order });
   }
-});
+}
 
 /** The Confirm button for an order, as in the portal: off while the order is flagged there. */
 function confirmButton(order) {
@@ -2086,8 +2130,7 @@ async function confirmOrder(order) {
 // The portal answered with new event links or flags: show them on what is open now.
 window.fleet.onPortalFacts(() => {
   if (!$('#orders-sheet').hidden && !ordersKept()) loadOrders(true);
-  const held = heldOrder();
-  if (held && orderShown) refreshOrder(held.id);
+  for (const slot of noteSlots) if (slot.order && slot.shown) refreshOrder(slot.order.id);
 });
 
 // The order tools are for our own team for now: internal licenses, and development runs (no license).
@@ -2194,11 +2237,13 @@ window.fleet.onOrdersLive((result) => {
   if (unacknowledged.size && updateInfo.settings.orderAlarm !== false) soundAlarm();
   // The list is the fast signal for the side panel too: when it shows the panel's order changed, or
   // gone from the queue, the panel asks for that order now.
-  const held = heldOrder();
-  if (!held || !orderShown || !result.orders) return;
-  const known = orderDetails.get(String(held.id))?.order ?? held;
-  const live = result.orders.find((order) => String(order.id) === String(held.id));
-  if (live ? live.status !== known.status : NEEDS_ACTION.includes(known.status)) refreshOrder(held.id);
+  if (!result.orders) return;
+  for (const { order: held, shown } of noteSlots) {
+    if (!held || !shown) continue;
+    const known = orderDetails.get(String(held.id))?.order ?? held;
+    const live = result.orders.find((order) => String(order.id) === String(held.id));
+    if (live ? live.status !== known.status : NEEDS_ACTION.includes(known.status)) refreshOrder(held.id);
+  }
 });
 
 const portalForm = $('#portal-form');
@@ -2591,8 +2636,9 @@ function profileHolding(order) {
  */
 function openOrder(order) {
   if (!order?.event_name) return;
-  // The order stays pinned on the note over every tab, whichever tab it is worked in.
-  pinnedOrder = order;
+  // The order stays pinned on a note of its own over every tab, whichever tab it is worked in, beside
+  // the notes of the orders opened before it.
+  if (!isPinned(order.id)) pinnedOrders.push(order);
   startOrderClock(order);
   setModal('#orders-sheet', false);
   const holder = profileHolding(order);
@@ -2601,7 +2647,7 @@ function openOrder(order) {
     runEventSearch(orderEvent(order, true), holder);
   } else {
     // Nobody to sign in as: no question, it opens in the tab in front, with that tab's account.
-    command('navigate', undefined, directURLOf(order) ?? `https://www.ticketmaster.com/search?q=${encodeURIComponent(order.event_name)}`);
+    command('openOrderEvent', undefined, { url: directURLOf(order) ?? `https://www.ticketmaster.com/search?q=${encodeURIComponent(order.event_name)}`, orderId: order.order_id ?? order.id });
   }
   renderOrderNote();
 }

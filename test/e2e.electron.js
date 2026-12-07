@@ -836,6 +836,31 @@ app.whenReady().then(async () => {
     await waitFor(() => ui(`document.querySelector('#address').value === 'https://e2e.ticketmaster.com/event/1'`), 'the event page from the portal');
     assert.match((await orderPanel()).title, /^Lakers vs Celtics/, 'the order stays with the tab as it moves on');
 
+    // A second order opened while the first is still on screen gets a note of its own beside it: the
+    // first stays where it is, and each note's × closes only its own order.
+    const notesShown = () => BrowserWindow.getAllWindows().filter((w) => w !== win && w.getParentWindow() === win && w.isVisible());
+    await ui(`document.querySelector('#orders-open').click()`);
+    await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 5`), 'orders for a second note');
+    await ui(`document.querySelector('#orders-table tbody tr[data-id="99998"] .event').click()`);
+    await waitFor(() => notesShown().length === 2, 'two order notes on screen');
+    assert.deepEqual(await ui(`noteSlots.map((slot) => slot.section.querySelector('.note-summary').title)`), ['Order #700000001', 'Order #799999998'], 'each order on a note of its own');
+    const second = notesShown().find((w) => w !== note);
+    assert.ok(note.isVisible() && second.getPosition()[0] + second.getSize()[0] <= note.getPosition()[0], 'the second note sits beside the first, not over it');
+    fs.writeFileSync(path.join(outDir, 'order-notes-two.png'), (await second.webContents.capturePage()).toPNG());
+    // The seat finder with two orders open that share an arena, an hour and Sec 112 Row F: on each
+    // event's page it looks for that event's order, never the other. It only runs on Ticketmaster's www
+    // addresses (this test's proxy sends those to the stand-in seat map too), so two orders are pinned for it.
+    const sameSeats = [1, 2].map((n) => ({ ...SYNC_ORDERS[5], id: 99980 + n, order_id: `70009998${n}`, event_url: `https://www.ticketmaster.com/event/E2E${n}` }));
+    await ui(`window.fleet.pinOrder(${JSON.stringify(sameSeats)})`);
+    for (const n of [1, 2, 1]) {
+      await run('navigate', `https://www.ticketmaster.com/event/E2E${n}`);
+      await waitFor(async () => (await ui('seatStatus?.orderId')) === sameSeats[n - 1].order_id, `on event ${n}, the seat finder looks for order ${n}`);
+    }
+    await ui(`pinSent = ''; sendPinnedOrders()`); // back to the orders on the notes
+    await ui(`noteSlots[1].section.querySelector('#order-unpin').click()`);
+    await waitFor(() => notesShown().length === 1 && note.isVisible(), 'closing the second note leaves the first');
+    assert.match((await orderPanel()).title, /^Lakers vs Celtics/, 'the first order is still on its note');
+
     await run('closeTab');
     // Opened from the Orders page, the order is pinned: it stays on the note over the other tabs until its × is pressed.
     await new Promise((resolve) => setTimeout(resolve, 500));

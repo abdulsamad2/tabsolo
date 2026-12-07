@@ -76,4 +76,4 @@ async function checkKey(fetchImpl, apiKey, timeout = 5000) {
   }
 }
 
-module.exports = { findEventURL, checkKey, discoveryURL, localDate };
+module.exports = { findEventURL, checkKey, discoveryURL, localDate, sameName };

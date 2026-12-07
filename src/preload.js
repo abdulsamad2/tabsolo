@@ -48,7 +48,7 @@ contextBridge.exposeInMainWorld('fleet', {
   testDiscovery: () => ipcRenderer.invoke('discovery:test'),
   orderDetail: (id) => ipcRenderer.invoke('orders:detail', id),
   confirmOrder: (id) => ipcRenderer.invoke('orders:confirm', id),
-  showOrderNote: (height) => ipcRenderer.send('order-note', height),
+  showOrderNote: (name, height) => ipcRenderer.send('order-note', name, height),
   getTextChest: () => ipcRenderer.invoke('textchest:get'),
   saveTextChest: (input) => ipcRenderer.invoke('textchest:save', input),
   scanProxies: () => ipcRenderer.invoke('proxies:scan'),
