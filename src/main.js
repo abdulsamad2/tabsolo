@@ -372,12 +372,14 @@ async function eventPageURL(event) {
   const key = activeDiscoveryKey();
   if (!key) return search;
   const id = String(event.orderId ?? '');
-  if (!id || !eventPageCache.has(id)) {
-    const found = await discovery.findEventURL(netFetch, key, event).catch((error) => { notify(`Event lookup failed: ${error.message}`); return null; });
-    if (id) eventPageCache.set(id, found?.url ?? null);
-    return found?.url ?? search;
+  const lookup = () => discovery.findEventURL(netFetch, key, event).then((found) => found?.url ?? null, (error) => { notify(`Event lookup failed: ${error.message}`); return null; });
+  if (!id) return (await lookup()) ?? search;
+  if (!eventPageCache.has(id)) {
+    // The lookup itself is kept while it runs, so the orders round every ten seconds doesn't ask twice.
+    // A page found redraws the open notes and the Orders page, where Search event becomes Open event.
+    eventPageCache.set(id, lookup().then((url) => { eventPageCache.set(id, url); if (url) win?.webContents.send('portal-facts'); return url; }));
   }
-  return eventPageCache.get(id) ?? search;
+  return (await eventPageCache.get(id)) ?? search;
 }
 
 /**
@@ -399,7 +401,16 @@ let portalProblem = null;
 let portalAsking = false;
 
 function addPortalLinks(orders) {
-  for (const order of orders) portal.addPortalFacts(order, portalFacts.get(String(order.id)));
+  for (const order of orders) {
+    portal.addPortalFacts(order, portalFacts.get(String(order.id)));
+    // The event's own page, looked up once per order when neither Automatiq nor the portal gives it:
+    // the note then offers Open event and the link, and a search only when nothing was found.
+    if (!/^https?:\/\//i.test(order.event_url ?? '') && order.event_name) {
+      const found = eventPageCache.get(String(order.order_id ?? order.id));
+      if (typeof found === 'string') order.event_url = found;
+      else if (found === undefined) eventPageURL(orderToEvent(order)).catch(() => {});
+    }
+  }
   askPortal(orders.map((order) => order.id));
 }
 
