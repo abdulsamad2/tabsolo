@@ -32,15 +32,15 @@ test('a resale offer id gives its listing number; a standard one does not', () =
 
 test('fan or broker, by the rules our scraper tags listings with', () => {
   const kinds = (offers) => Object.fromEntries(resaleKinds(new Map(Object.entries(offers))));
-  // Sports: a price written as a bare integer is a broker's.
+  // Both ways of writing a price on one event: a price written as a bare integer is a broker's.
   assert.deepStrictEqual(kinds({ a: { int: true }, b: { int: false }, c: { int: undefined } }), { a: 'broker', b: 'fan', c: 'fan' });
-  // Every price an integer: the format changed, so nobody is called a broker.
+  // Every price an integer: the price says nothing, so nobody is called a broker.
   assert.deepStrictEqual(kinds({ a: { int: true }, b: { int: true } }), { a: 'fan', b: 'fan' });
-  // Concerts (no integers): three listings numbered close together are one broker's upload.
+  // No integers: three listings numbered close together are one broker's upload. Everything else is a fan's.
   const [x, y, z, lone] = [500, 520, 560, 50000000].map((n) => resaleOffer(1200000000 + n));
   assert.deepStrictEqual(
     kinds({ [x]: { int: false }, [y]: { int: false }, [z]: { int: false }, [lone]: { int: false }, unnumbered: { int: false } }),
-    { [x]: 'broker', [y]: 'broker', [z]: 'broker', [lone]: 'fan' },
+    { [x]: 'broker', [y]: 'broker', [z]: 'broker', [lone]: 'fan', unnumbered: 'fan' },
   );
 });
 
@@ -64,7 +64,10 @@ test('standard seats get a price to colour; resale seats keep the page colour an
   const script = buildSeatPriceScript(prices);
   assert.match(script, /"seats":\{"STD":49,"PRI":80\}/);
   assert.match(script, /"resale":\{"ABC":\["broker",190.5\],"ABD":\["broker",190.5\],"XY":\["fan",222\]\}/);
-  assert.match(script, /Resale seats: 1 fan · 2 broker/);
+  assert.match(script, /Resale seats: 1 fan · 2 broker"/);
+  // A later response that lists an offer without its price does not forget how the price was written.
+  addFacets(prices, { facets: [{ available: true, inventoryTypes: ['resale'], offers: ['r1'], places: ['ABC'] }] });
+  assert.match(buildSeatPriceScript(prices), /"ABC":\["broker",null\][\s\S]*Resale seats: 1 fan · 2 broker"/);
 });
 
 test('each different price gets its own colour, cheapest green and dearest red', () => {

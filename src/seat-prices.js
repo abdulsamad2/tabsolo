@@ -35,7 +35,10 @@ function expandPlaces(text) {
 // ---- Fan or broker resale ----
 // Ticketmaster does not say who sells a resale listing. These are the rules our scraper tags listings
 // by (playwright/helpers/resaleClassifier.js), kept the same here so the map agrees with the tags on
-// our orders. They are a good guess, not a fact.
+// our orders, and like the scraper every listing gets an answer. Measured on 9,233 real listings from
+// 7 events (Oct-Dec 2026): the price rule is the strong one but only about one event in five has it;
+// the listing-number rule that covers the rest was right for 81% of listings (97% of the ones it called
+// broker, 78% of the ones it called fan).
 
 /** The listing number in a resale offer id, which is base32 for "3|<listing>|<hash>"; null for any other offer (standard is "2|…"). */
 function listingIdOf(offerId) {
@@ -66,20 +69,20 @@ function intPrices(rawText) {
 }
 
 /**
- * Fan or broker for the resale offers seen on a page (`offers`: id -> { int }): Map id -> 'fan' | 'broker'.
- * Where some resale prices are written as bare integers and some with decimals (sports), an integer is
- * a broker. All integers means Ticketmaster changed its format: all fan, the mistake that costs less.
- * With no integers (concerts write every price with decimals), listing numbers decide: three or more
- * within 100 of each other were uploaded in bulk, by a broker. An offer with no listing number is left out.
+ * Fan or broker for every resale offer seen on a page (`offers`: id -> { int }): Map id -> 'fan' | 'broker'.
+ * Where some resale prices are written as bare integers and some with decimals (some sports events), an
+ * integer is a broker. All integers means the price says nothing here: all fan, the mistake that costs less.
+ * With no integers (concerts, and most games), listing numbers decide: three or more within 100 of each
+ * other were uploaded in bulk, by a broker. Anything else, an offer with no listing number included, is a fan's.
  */
 function resaleKinds(offers) {
   const ids = [...offers.keys()];
   const ints = ids.filter((id) => offers.get(id).int === true).length;
   const decimals = ids.filter((id) => offers.get(id).int === false).length;
   if (ints > 0) return new Map(ids.map((id) => [id, decimals > 0 && offers.get(id).int === true ? 'broker' : 'fan']));
-  const kinds = new Map();
+  const kinds = new Map(ids.map((id) => [id, 'fan']));
   let cluster = [];
-  const close = () => { for (const offer of cluster) kinds.set(offer.id, cluster.length >= 3 ? 'broker' : 'fan'); };
+  const close = () => { if (cluster.length >= 3) for (const offer of cluster) kinds.set(offer.id, 'broker'); };
   for (const offer of ids.map((id) => ({ id, listing: listingIdOf(id) })).filter((o) => o.listing !== null).sort((a, b) => a.listing - b.listing)) {
     if (cluster.length && offer.listing - cluster.at(-1).listing > 100) { close(); cluster = []; }
     cluster.push(offer);
@@ -103,7 +106,7 @@ function addFacets(prices, body, rawText = '') {
     const ids = facet.offers ?? [];
     const resale = (facet.inventoryTypes ?? ids.map((id) => offers.get(id)?.inventoryType)).some((type) => /resale/i.test(type ?? ''));
     const [cheapest] = ids.map((id) => ({ id, price: Number(offers.get(id)?.totalPrice ?? offers.get(id)?.listPrice) })).filter((offer) => offer.price > 0).sort((a, b) => a.price - b.price);
-    if (resale) for (const id of ids) prices.offers.set(id, { int: ints.get(id) });
+    if (resale) for (const id of ids) prices.offers.set(id, { int: ints.get(id) ?? prices.offers.get(id)?.int });
     for (const id of (facet.places ?? []).flatMap(expandPlaces)) {
       if (resale) { prices.resale.set(id, { offer: cheapest?.id ?? ids[0], price: cheapest?.price ?? null }); prices.seats.delete(id); }
       else if (cheapest && !prices.resale.has(id)) prices.seats.set(id, cheapest.price);

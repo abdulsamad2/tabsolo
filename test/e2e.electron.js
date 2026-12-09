@@ -729,6 +729,9 @@ app.whenReady().then(async () => {
     assert.equal(await ui(`document.querySelector('#orders-table tbody tr .event strong').textContent`), 'Bad Bunny');
     // Taylor Swift's orders carry no listing tags: their Fan badge comes from the internal notes.
     assert.deepEqual(await ui(`[...document.querySelectorAll('#orders-table tbody tr')].map((row) => row.querySelector('.kind-badge')?.textContent ?? '')`), ['Broker', 'Fan', 'Broker', 'Fan', 'Broker'], 'inventory type from tags or notes');
+    // A word in the notes never turns a standard ticket into a fan's; broker in the tags or the notes wins.
+    assert.deepEqual(await ui(`[{ last_seen_inventory_tags: 'resale' }, { last_seen_inventory_tags: 'standard', last_seen_internal_notes: 'Fan club presale' }, { last_seen_inventory_tags: ['resale', 'fan inventory'], last_seen_internal_notes: 'BROKER' }, { inventory_tags: 'resale broker' }, {}].map((order) => inventoryKind(order)?.label ?? null)`),
+      ['Fan', 'Standard', 'Broker', 'Broker', null]);
     // The portal was asked once for the whole page of orders, and its facts are on the order.
     assert.deepEqual(portalRequests.at(-1), { ids: '99999,9000,9001,9002,99998', key: 'portal-e2e-key' });
     // Confirm is offered as in the portal, and is off for an order flagged there.
@@ -787,7 +790,8 @@ app.whenReady().then(async () => {
         title: section.querySelector('.note-summary').textContent,
         total: section.querySelector('#order-title .note-total')?.textContent ?? null,
         marketplace: section.querySelector('#order-rows .marketplace-pill')?.textContent ?? null,
-        kind: section.querySelector('#order-title .kind-badge')?.textContent ?? null,
+        kind: section.querySelector('#order-rows .kind-badge')?.textContent ?? null,
+        folded: section.querySelector('.note-seats').textContent,
         seats: [...section.querySelectorAll('.seat-chip')].map((chip) => chip.textContent),
         status: section.querySelector('.status-pill').textContent,
         issue: section.querySelector('.order-issue')?.textContent ?? null,
@@ -803,8 +807,11 @@ app.whenReady().then(async () => {
     const [, noteOpen] = note.getContentSize();
     const wanted = await ui(`Math.ceil(orderSection.querySelector('.note-head').getBoundingClientRect().height + orderSection.querySelector('#order-rows').scrollHeight)`);
     assert.ok(noteOpen > 200 && Math.abs(noteOpen - Math.min(wanted, Math.round(win.getContentSize()[1] * 0.8))) <= 1, `note height ${noteOpen} for ${wanted} of content`);
+    assert.equal(await ui(`orderSection.querySelector('.note-seats').offsetHeight`), 0, 'open, the seats are the big chips, not a line in the title');
     await ui(`orderSection.querySelector('#order-fold').click()`);
-    await waitFor(() => note.getContentSize()[1] < 60, 'the folded note is only its title');
+    await waitFor(() => note.getContentSize()[1] < 70, 'the folded note is only its title');
+    assert.ok(await ui(`orderSection.querySelector('.note-seats').offsetHeight`) > 0, 'folded, the title still says the seats');
+    fs.writeFileSync(path.join(outDir, 'order-note-folded.png'), (await note.webContents.capturePage()).toPNG());
     await ui(`orderSection.querySelector('#order-fold').click()`);
     await waitFor(() => note.getContentSize()[1] === noteOpen, 'the note opened again');
     // A dialog covers the tab, so its note steps aside with it and comes back after.
@@ -814,7 +821,7 @@ app.whenReady().then(async () => {
     await waitFor(() => note.isVisible(), 'the note back over the page');
     fs.writeFileSync(path.join(outDir, 'order-note.png'), (await note.webContents.capturePage()).toPNG());
     assert.deepEqual(results.orderPanel, {
-      title: 'Lakers vs Celtics · Sec 112 · Row F', total: '$241.00', marketplace: 'Viagogo', kind: 'Broker', seats: ['Sec112', 'RowF', 'Seats5, 6', 'Qty2', 'Total$241.00'],
+      title: 'Lakers vs Celtics', total: '$241.00', marketplace: 'Viagogo', kind: 'Broker', folded: 'Sec 112 · Row F · Seats 5, 6 · Qty 2 · Broker', seats: ['Sec112', 'RowF', 'Seats5, 6', 'Qty2'],
       status: 'Invoiced', issue: 'Flagged: Seats split across rows. Clear the flag in the portal to confirm.',
       rows: {
         'Order #': '700000001', 'Send to': 'buyer@example.com',
@@ -914,6 +921,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(await ui(`[window.alarms, document.querySelector('#orders-tab').classList.contains('attention'), document.querySelector('#order-ack').hidden, document.querySelector('#order-ack-text').textContent]`),
       [1, true, false, 'New order #799999997: Coldplay · Sec 112 · Qty 2']);
     assert.deepEqual(notifications.at(-1), { title: 'New order #799999997', body: 'Coldplay · Sec 112 · Qty 2' });
+    assert.deepEqual(await ui(`[...document.querySelectorAll('#order-ack button')].map((b) => b.textContent)`), ['Open event', 'Open orders', 'Acknowledge'], 'the alarm offers the event itself, the Orders page, or silence');
     assert.equal(await ui(`document.querySelector('#orders-open').hidden`), true, 'the tab replaces the toolbar button');
     // Nobody has acknowledged it, so it rings again.
     await waitFor(() => ui(`window.alarms === 2`), 'the alarm repeating until acknowledged', 25000);
@@ -923,9 +931,13 @@ app.whenReady().then(async () => {
     assert.deepEqual(await ui(`(() => {
       const tab = document.querySelector('#orders-tab');
       const top = document.querySelector('#orders-sheet').getBoundingClientRect().top;
+      // The alarm's bar stays in reach on the page: under the tabs, with the page starting below it.
+      const bar = document.querySelector('#order-ack').getBoundingClientRect();
       return [document.querySelector('#orders-table tbody tr .event strong').textContent, tab.getAttribute('aria-selected'), tab.classList.contains('attention'),
-        top > 0 && Math.abs(top - document.querySelector('#tab-strip').getBoundingClientRect().bottom) < 1];
+        bar.height > 0 && Math.abs(bar.top - document.querySelector('#tab-strip').getBoundingClientRect().bottom) < 1 && Math.abs(top - bar.bottom) < 1];
     })()`), ['Coldplay', 'true', false, true]);
+    const alarmRows = () => ui(`[...document.querySelectorAll('#orders-table tbody tr.alarm .event strong')].map((cell) => cell.textContent)`);
+    assert.deepEqual(await alarmRows(), ['Coldplay'], 'the order the alarm is for stands out in the list');
     // By keyboard: ↓ twice lands on the second order.
     await ui(`for (const key of ['ArrowDown', 'ArrowDown']) document.dispatchEvent(new KeyboardEvent('keydown', { key }))`);
     assert.equal(await ui(`document.querySelector('#orders-table tbody tr.kb-focus .event strong').textContent`), await ui(`document.querySelectorAll('#orders-table tbody tr')[1].querySelector('.event strong').textContent`));
@@ -935,6 +947,8 @@ app.whenReady().then(async () => {
     await ui(`document.querySelector('#order-ack-btn').click()`);
     const rungAtAck = await ui('window.alarms');
     assert.equal(await ui(`document.querySelector('#order-ack').hidden`), true);
+    assert.deepEqual(await alarmRows(), [], 'acknowledged, it is a row like the others');
+    assert.equal(await ui(`Math.abs(document.querySelector('#orders-sheet').getBoundingClientRect().top - document.querySelector('#tab-strip').getBoundingClientRect().bottom) < 1`), true, 'the page moves back up under the tabs');
     // Live while it is open: an order that stops needing anyone leaves by itself.
     SYNC_ORDERS.find((o) => o.id === 99997).status = 'confirmed';
     await waitFor(() => ui(`document.querySelectorAll('#orders-table tbody tr').length === 4`), 'the list following Automatiq by itself', 25000);
@@ -957,16 +971,26 @@ app.whenReady().then(async () => {
     // The alarm has its own switch: off, a new order still shows on the tab but makes no sound.
     await ui(`document.querySelector('#setting-order-alarm').click()`);
     await waitFor(() => ui(`window.fleet.getUpdateInfo().then((info) => info.settings.orderAlarm === false)`), 'the alarm switched off');
-    SYNC_ORDERS.unshift({ ...SYNC_ORDERS[5], id: 99996, order_id: '799999996', status: 'problem', event_name: 'Adele' });
+    SYNC_ORDERS.unshift({ ...SYNC_ORDERS[5], id: 99995, order_id: '799999995', status: 'invoiced', event_name: 'Drake' }, { ...SYNC_ORDERS[5], id: 99996, order_id: '799999996', status: 'problem', event_name: 'Adele' });
     await waitFor(() => ui(`document.querySelector('#orders-tab').classList.contains('attention')`), 'a new order with the alarm off', 25000);
     assert.equal(await ui('window.alarms'), rungAtAck, 'Acknowledge stopped the alarm, and it makes no sound when switched off');
     assert.equal(await ui(`document.querySelector('#order-ack').hidden`), false, 'the new order still needs acknowledging');
+    // Two came at once: each has its own button on the bar, and one click goes from the alarm to that
+    // order's event, with the order on a note. That answers its alarm; the other order's stays.
+    assert.deepEqual(await ui(`[...document.querySelectorAll('#order-ack-events button')].map((b) => b.textContent)`), ['Open #799999995', 'Open #799999996']);
+    fs.writeFileSync(path.join(outDir, 'order-alarm.png'), (await win.webContents.capturePage()).toPNG());
+    await ui(`document.querySelectorAll('#order-ack-events button')[1].click()`);
+    await waitFor(() => ui(`document.querySelector('#address').value === 'https://www.ticketmaster.com/search?q=Adele'`), 'the new order\'s event from the alarm, in one click');
+    assert.deepEqual(await ui(`[noteSlots.filter((slot) => slot.order).map((slot) => slot.section.querySelector('.note-summary').textContent), document.querySelector('#order-ack-text').textContent, [...document.querySelectorAll('#order-ack-events button')].map((b) => b.textContent)]`),
+      [['Adele'], 'New order #799999995: Drake · Sec 112 · Qty 2', ['Open event']]);
+    await ui(`noteSlots.find((slot) => slot.order).section.querySelector('#order-unpin').click()`);
     await ui(`document.querySelector('#order-ack-btn').click()`);
+    assert.equal(await ui(`document.querySelector('#order-ack').hidden`), true);
     await ui(`document.querySelector('#order-alarm-test').click()`);
     assert.equal(await ui('window.alarms'), rungAtAck + 1, 'the Settings button sounds the alarm to try it');
     await waitFor(() => notifications.at(-1).title === 'TabSolo order alarm', 'the test notification');
     // Turned off, the tab goes and so does the polling.
-    SYNC_ORDERS.splice(0, 2);
+    SYNC_ORDERS.splice(0, 3);
     await ui(`document.querySelector('#setting-orders-page').click()`);
     await waitFor(() => ui(`document.querySelector('#orders-tab').hidden`), 'the Orders tab gone');
     await new Promise((resolve) => setTimeout(resolve, 800));

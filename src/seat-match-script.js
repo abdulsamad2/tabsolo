@@ -150,8 +150,10 @@ function buildSeatMatchScript(order) {
     //     <g data-component="svg__row" data-row-name="M">
     //       <circle data-component="svg__seat" data-seat-name="5" class="seat is-available ...">
     // Selected seats are wrapped in a <g data-component="svg__seat"> that contains a <circle>+<path>.
-    // Only "is-available" seats are buyable; everything else is sold / held / filtered out.
-    const isAvailableSeat = (el) => (el.getAttribute('class') || '').includes('is-available');
+    // Only "is-available" seats are buyable; everything else is sold / held / filtered out. Current
+    // Ticketmaster maps carry that token in data-statuses ("is-available is-filtered primary") and style
+    // the <circle> with a hashed class; older primary/resale maps put "is-available" in class itself.
+    const isAvailableSeat = (el) => ((el.getAttribute('data-statuses') || '') + ' ' + (el.getAttribute('class') || '')).includes('is-available');
 
     const matchSeats = () => {
       const matches = [];
@@ -326,14 +328,17 @@ function buildSeatMatchScript(order) {
     // match. Visible + enabled + inside the document is required so we don't press hidden templates.
     const findAddToCart = () => {
       const candidates = Array.from(document.querySelectorAll(
-        '[data-bdd="offer-card-cta"], [data-bdd*="add-to-cart"], [data-bdd*="reserve"], ' +
-        '[data-bdd*="checkout"], button, [role="button"], a.btn-primary'
-      ));
-      const needle = /^(reserve tickets?|add to cart|proceed to payment|buy( tickets?)?|continue|checkout|get tickets?)$/i;
-      return candidates.find((el) => {
-        const label = (el.textContent || el.getAttribute('aria-label') || '').trim();
-        return needle.test(label) && !el.disabled && el.offsetParent !== null;
-      }) || null;
+        '[data-bdd*="cta"], [data-bdd*="add-to-cart"], [data-bdd*="reserve"], [data-bdd*="checkout"], ' +
+        'button, [role="button"], a.btn-primary, a[role="button"]'
+      )).filter((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true' && el.offsetParent !== null);
+      const text = (el) => (el.textContent || el.getAttribute('aria-label') || '').trim();
+      // "Select …" only picks an offer and "Close …" shuts the panel — never the cart step itself.
+      const real = candidates.filter((el) => !/^(select|close)\b/i.test(text(el)));
+      // Ticketmaster varies the final button: Reserve / Add / Add to Cart / Proceed to Payment … . Match a
+      // strong cart phrase anywhere first, else a whole-label short CTA (so a stray word can't trigger it).
+      const strong = /\b(add to (cart|order)|proceed to (payment|checkout)|continue to checkout|place (order|in cart)|complete (order|purchase))\b/i;
+      const exact = /^(reserve( tickets?)?|add|add \d+( tickets?)?|add to (cart|order)|proceed to payment|place order|checkout|get tickets?)$/i;
+      return real.find((el) => strong.test(text(el))) || real.find((el) => exact.test(text(el))) || null;
     };
 
     const scan = () => {

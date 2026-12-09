@@ -243,6 +243,11 @@ label > input, label > select, label > textarea { color: var(--text); font-size:
 #order-ack strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #order-ack button { padding: 4px 12px; border-radius: 6px; border: 1px solid #fff; background: transparent; color: #fff; font-weight: 600; cursor: pointer; }
 #order-ack button.primary { background: #fff; color: var(--burn); }
+#order-ack-events { display: flex; gap: 6px; }
+#order-ack-events:empty { display: none; }
+/* On the Orders page the bar sits between the tabs and the page, which starts under it (renderOrdersTab). */
+#order-ack.over-orders { position: fixed; left: 0; right: 0; z-index: 101; }
+#order-ack.over-orders #order-ack-open { display: none; }
 @keyframes ack-pulse { 50% { background: color-mix(in srgb, var(--burn) 75%, #000); } }
 #orders-live { font-size: 12px; color: var(--success); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #orders-live.error { color: var(--error-text); }
@@ -979,7 +984,7 @@ button.danger:hover:not(:disabled) { background: var(--error-bg); border-color: 
 
 /* The order this tab is working on: a note in a small window of its own, over the page. It is moved
    by its title and folds down to it. (It stays at the top of the side panel only if that window can't open.) */
-.note-head { display: flex; align-items: center; gap: 6px; }
+.note-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
 .note-head strong { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #order-rows { display: grid; gap: 6px; }
 body.order-note { overflow: hidden; background: var(--surface); }
@@ -993,6 +998,9 @@ body.order-note { border-radius: 10px; }
 #order-title { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .note-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .note-total { flex: none; font-variant-numeric: tabular-nums; }
+/* The seats, on the title bar's second line: only while the note is folded (open, it shows them big). */
+.note-seats { flex: 0 0 100%; padding-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.note-head:has(+ #order-rows:not([hidden])) .note-seats { display: none; }
 .status-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--subtle); }
 .status-dot.s-invoiced { background: #f59f00; }
 .status-dot.s-problem, .status-dot.s-delivery_problem { background: var(--burn); }
@@ -1004,9 +1012,10 @@ body.order-note { border-radius: 10px; }
 .note-event { display: grid; gap: 2px; }
 .note-event strong { font-size: 14px; line-height: 1.3; }
 .note-event span { font-size: 11.5px; color: var(--muted); }
-.seat-chips { display: grid; grid-template-columns: repeat(auto-fit, minmax(52px, 1fr)); gap: 6px; margin: 4px 0; }
+/* Each chip is as wide as what it says and they share the row, so a long seat list wraps and never spills. */
+.seat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
 .seat-chip {
-  display: grid; gap: 1px; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--border);
+  flex: 1 1 auto; min-width: 52px; display: grid; gap: 1px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--surface-2); cursor: copy; text-align: center;
 }
 .seat-chip:hover { border-color: var(--brand); }
@@ -1354,6 +1363,10 @@ button.confirm-yes.danger-yes:hover:not(:disabled) { background: color-mix(in sr
 button.confirm-yes { background: var(--success); border-color: var(--success); color: #fff; font-weight: 600; }
 button.confirm-yes:hover:not(:disabled) { background: color-mix(in srgb, var(--success) 85%, #000); border-color: transparent; }
 #orders-table tbody tr.kb-focus { box-shadow: inset 3px 0 0 var(--accent); background: var(--surface-2); }
+/* An order whose alarm nobody has answered yet: the alarm's colour, until it is opened or acknowledged. */
+#orders-table tbody tr.alarm { background: color-mix(in srgb, var(--burn) 10%, transparent); }
+#orders-table tbody tr.alarm:hover { background: color-mix(in srgb, var(--burn) 16%, transparent); }
+#orders-table tbody tr.alarm:not(.kb-focus, .selected) { box-shadow: inset 3px 0 0 var(--burn); }
 #order-rows .pd-value { text-overflow: ellipsis; }
 .order-clock { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--accent); white-space: nowrap; }
 .order-clock[data-done] { color: var(--muted, #888); }

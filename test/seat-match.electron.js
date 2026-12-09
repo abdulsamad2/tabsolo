@@ -28,8 +28,10 @@ async function runPage(html, orderFields) {
   }
   // The last case's finder stops, then the new map goes in.
   await win.webContents.executeJavaScriptInIsolatedWorld(7302, [{ code: 'window.__fleetSeatTeardown?.()' }]);
+  // A case may set window.__onSeatClick to react to a click (e.g. reveal Reserve once seats are picked);
+  // it survives this reset, unlike document.onclick, which we own.
   await win.webContents.executeJavaScript(`window.clicks = []; document.body.innerHTML = ${JSON.stringify(html)};
-    document.onclick = (e) => clicks.push(e.target.id); 0`);
+    document.onclick = (e) => { clicks.push(e.target.id); window.__onSeatClick && window.__onSeatClick(e); }; 0`);
   // A page frozen by the finder never answers: give it a deadline instead of hanging the suite.
   await Promise.race([
     win.webContents.executeJavaScriptInIsolatedWorld(7302, [{ code: buildSeatMatchScript({ ...orderFields, order_id: String(++order) }) }], true),
@@ -48,7 +50,9 @@ async function runPage(html, orderFields) {
   const status = () => win.webContents.executeJavaScriptInIsolatedWorld(7302, [{ code: 'window.__fleetSeatStatus?.text' }]);
   before.banner = await status();
   if (process.env.SEAT_SHOT) fs.writeFileSync(`${process.env.SEAT_SHOT}-${order}.png`, (await win.webContents.capturePage()).toPNG());
-  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter', modifiers: ['meta'] });
+  // ⌘Enter tests the manual click path; a case that auto-clicks (autoClick/grab) has already clicked, so
+  // sending it would just re-click the same seats. Always wait, so an auto-click's Reserve press lands.
+  if (!orderFields.autoClick && !orderFields.grab) win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter', modifiers: ['meta'] });
   await new Promise((resolve) => setTimeout(resolve, 600));
   return { ...before, after: await status(), clicks: await win.webContents.executeJavaScript('clicks') };
 }
@@ -89,9 +93,7 @@ app.whenReady().then(async () => {
     const lookAlikes = await run(['Upper 108', 'Lower 108'], '108');
     assert.deepEqual([lookAlikes.marked, lookAlikes.clicks], [[], []], 'look-alike sections: nothing picked');
 
-    // Auto-click (the test harness and auto-open with autoClick): seats are clicked without a key press, and
-    // the Reserve button Ticketmaster shows once seats are picked is pressed too. Nothing is touched before it appears.
-    await win.webContents.executeJavaScript(`document.onclick = (e) => { clicks.push(e.target.id); if (e.target.id === 'b6' && !document.querySelector('#reserve')) {
+    await win.webContents.executeJavaScript(`window.__onSeatClick = (e) => { if (e.target.id === 'b6' && !document.querySelector('#reserve')) {
       const b = document.createElement('button'); b.id = 'reserve'; b.setAttribute('data-bdd', 'offer-card-cta'); b.textContent = 'Reserve Tickets'; document.body.append(b); } }; 0`);
     const auto = await runPage(MAP('8', '108'), { section: '108', row: 'M', low_seat: 5, high_seat: 6, autoClick: true });
     assert.deepEqual(auto.clicks, ['b5', 'b6', 'reserve'], 'both seats, then the Reserve button that appeared');

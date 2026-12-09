@@ -1846,18 +1846,24 @@ setInterval(() => {
 
 const filled = (value) => value !== null && value !== undefined && value !== '';
 const seatText = (order) => order.seats ?? [order.low_seat, order.high_seat].filter(filled).filter((seat, i, all) => all.indexOf(seat) === i).join('–');
+/** The type a piece of text names. Our scraper's tags are "resale broker", "resale fan inventory", "resale" and "standard"; resale with no more said is a fan's, as the portal reads it. */
+function kindIn(text) {
+  const words = String(text ?? '').toUpperCase();
+  if (/\bBROKER\b/.test(words)) return { key: 'broker', label: 'Broker' };
+  if (/\bRESALE\b|\bFAN\b/.test(words)) return { key: 'fan', label: 'Fan' };
+  if (/\bSTANDARD\b/.test(words)) return { key: 'standard', label: 'Standard' };
+  return null;
+}
 /**
- * Fan or broker inventory (or standard), from the listing tags Automatiq keeps on the order, as the portal
- * reads them, or from the listing's internal notes: the team writes the type there, and the notes come
- * with every order while the tags often arrive only later.
+ * Fan or broker inventory (or standard), from the listing tags Automatiq keeps on the order, or from the
+ * listing's internal notes: the team writes the type there, and the notes come with every order while
+ * the tags often arrive only later. Broker in either one wins, as before; otherwise the tags are asked
+ * first, so a word in the notes ("fan club") never turns a standard ticket into a fan's.
  */
 function inventoryKind(order) {
   const tags = order.last_seen_inventory_tags ?? order.inventory_tags;
-  const text = [Array.isArray(tags) ? tags.join(' ') : tags, order.last_seen_internal_notes ?? order.internal_notes].map((part) => String(part ?? '')).join(' ').toUpperCase();
-  if (/\bBROKER\b/.test(text)) return { key: 'broker', label: 'Broker' };
-  if (/\bRESALE\b|\bFAN\b/.test(text)) return { key: 'fan', label: 'Fan' };
-  if (/\bSTANDARD\b/.test(text)) return { key: 'standard', label: 'Standard' };
-  return null;
+  const said = [Array.isArray(tags) ? tags.join(' ') : tags, order.last_seen_internal_notes ?? order.internal_notes].map(kindIn);
+  return said.find((kind) => kind?.key === 'broker') ?? said.find(Boolean) ?? null;
 }
 /** The marketplace the order was sold on, coloured as on the Orders page. */
 const marketplacePill = (order) => (order.marketplace
@@ -1959,27 +1965,29 @@ function drawOrder(slot) {
   section.dataset.key = key;
   const el = (tag, props = {}) => Object.assign(document.createElement(tag), props);
 
-  // The title bar is the whole note when folded, so it says what the order is at a glance.
+  // The title bar is the whole note when folded: the event and the price, and under them (only then,
+  // styles.css) the seats and whose tickets to buy, which the open note shows big instead.
+  const seatFacts = [['Sec', order.section], ['Row', order.row], ['Seats', seatText(order)], ['Qty', order.quantity]].filter(([, value]) => filled(value));
   section.querySelector('#order-title').replaceChildren(
     el('span', { className: `status-dot s-${order.status ?? 'unknown'}`, title: titleCase(order.status ?? '') }),
-    el('span', { className: 'note-summary', title: `Order #${order.order_id ?? order.id ?? ''}`, textContent: [order.event_name ?? `#${order.order_id ?? order.id ?? ''}`, order.section && `Sec ${order.section}`, order.row && `Row ${order.row}`].filter(Boolean).join(' · ') }),
-    // The price stays in view when the note is folded to its title.
+    el('span', { className: 'note-summary', title: `Order #${order.order_id ?? order.id ?? ''}`, textContent: order.event_name ?? `#${order.order_id ?? order.id ?? ''}` }),
     filled(order.total) ? el('b', { className: 'note-total', textContent: money(order.total), title: 'Order total' }) : '',
-    kindBadge(order),
   );
+  section.querySelector('.note-seats').textContent = [...seatFacts.map(([label, value]) => `${label} ${value}`), inventoryKind(order)?.label].filter(Boolean).join(' · ');
 
   const rows = [];
   const head = el('div', { className: 'note-event' });
-  head.append(el('span', { textContent: [eventDate(order.occurs_at), [order.venue_name ?? order.venue, order.city].filter(Boolean).join(', ')].filter(Boolean).join(' · ') }));
+  // When (and how soon) on one line, where on the next.
+  const whenWhere = [[eventDate(order.occurs_at), untilEvent(order.occurs_at)], [order.venue_name ?? order.venue, order.city]];
+  head.append(...whenWhere.map((parts, i) => parts.filter(Boolean).join(i ? ', ' : ' · ')).filter(Boolean).map((textContent) => el('span', { textContent })));
   const meta = el('div', { className: 'order-meta' });
-  meta.append(statusPill(order.status), marketplacePill(order), orderClock(times), untilEvent(order.occurs_at) ?? '');
+  meta.append(statusPill(order.status), marketplacePill(order), kindBadge(order), orderClock(times));
   rows.push(head, meta, el('p', { id: 'order-seat-status', className: 'seat-status', hidden: true }));
   if (order.issue_note) rows.push(el('p', { className: 'order-issue', textContent: `Flagged: ${order.issue_note}. Clear the flag in the portal to confirm.` }));
 
-  // The seats, big: each one copies with a click.
+  // The seats, big: each one copies with a click. (The total is in the title.)
   const seats = el('div', { className: 'seat-chips' });
-  for (const [label, value] of [['Sec', order.section], ['Row', order.row], ['Seats', seatText(order)], ['Qty', order.quantity], ['Total', money(order.total)]]) {
-    if (!filled(value)) continue;
+  for (const [label, value] of seatFacts) {
     const chip = iconButton('', 'copy', `Copy ${label}`, { value, label });
     chip.className = 'seat-chip';
     chip.append(el('small', { textContent: label }), el('b', { textContent: String(value) }));
@@ -2159,7 +2167,13 @@ function renderOrdersTab() {
   tab.setAttribute('aria-selected', String(open));
   if (open) tab.classList.remove('attention');
   $('#tab-strip').classList.toggle('on-orders', open);
-  sheet.style.top = tab.hidden ? '' : `${$('#tab-strip').getBoundingClientRect().bottom}px`;
+  // A new order's bar stays in reach on the Orders page: under the tabs, with the page starting below it.
+  const bar = $('#order-ack');
+  const over = open && !bar.hidden;
+  const top = $('#tab-strip').getBoundingClientRect().bottom;
+  bar.classList.toggle('over-orders', over);
+  bar.style.top = over ? `${top}px` : '';
+  sheet.style.top = tab.hidden ? '' : `${top + (over ? bar.offsetHeight : 0)}px`;
 }
 /** Going to a tab leaves the Orders page: it only stays over the tabs while it is the one chosen. */
 function leaveOrdersPage() {
@@ -2195,18 +2209,34 @@ function soundAlarm() {
   } catch {}
 }
 
-// A new order rings with every update (every 10 seconds) until someone presses Acknowledge (or
-// Open orders) on the bar under the toolbar. Opening the page alone does not stop it.
-const unacknowledged = new Map(); // order id -> order
+// A new order rings with every update (every 10 seconds) until someone answers it on the bar under
+// the toolbar: Open event (that order's event page, in one click), Open orders, or Acknowledge.
+// Opening the Orders page alone does not stop it; opening the order itself, from anywhere, does.
+const unacknowledged = new Map(); // order id, as text -> order
+const ACK_EVENT_BUTTONS = 3; // more new orders than this at once are opened from the Orders page
 
 function renderOrderAck() {
   const bar = $('#order-ack');
   const orders = [...unacknowledged.values()];
   bar.hidden = orders.length === 0;
-  if (!orders.length) return;
+  if (orders.length) drawOrderAck(orders);
+  // The Orders page marks the same orders, so the new ones stand out from the rest of the list.
+  for (const row of document.querySelectorAll('#orders-table tbody tr')) row.classList.toggle('alarm', unacknowledged.has(row.dataset.id));
+  renderOrdersTab(); // the bar goes over the Orders page, or lets the page back up
+}
+function drawOrderAck(orders) {
+  const facts = (order) => `${order.event_name ?? ''}${order.section ? ` · Sec ${order.section}` : ''}${order.quantity ? ` · Qty ${order.quantity}` : ''}`;
   $('#order-ack-text').textContent = orders.length === 1
-    ? `New order #${orders[0].order_id}: ${orders[0].event_name ?? ''}${orders[0].section ? ` · Sec ${orders[0].section}` : ''}${orders[0].quantity ? ` · Qty ${orders[0].quantity}` : ''}`
+    ? `New order #${orders[0].order_id}: ${facts(orders[0])}`
     : `${orders.length} new orders: ${orders.map((order) => `#${order.order_id}`).join(', ')}`;
+  $('#order-ack-events').replaceChildren(...orders.filter((order) => order.event_name).slice(0, ACK_EVENT_BUTTONS).map((order) => {
+    const button = Object.assign(document.createElement('button'), {
+      type: 'button', className: 'primary', textContent: orders.length === 1 ? 'Open event' : `Open #${order.order_id}`,
+      title: `Go straight to the event for ${facts(order)}. The order stays on a note over the page.`,
+    });
+    button.dataset.id = order.id;
+    return button;
+  }));
 }
 function acknowledgeOrders() {
   unacknowledged.clear();
@@ -2214,6 +2244,15 @@ function acknowledgeOrders() {
 }
 $('#order-ack-btn').addEventListener('click', acknowledgeOrders);
 $('#order-ack-open').addEventListener('click', () => { acknowledgeOrders(); openOrders(); });
+$('#order-ack-events').addEventListener('click', (event) => {
+  const id = event.target.closest('button')?.dataset.id;
+  if (!id) return;
+  // The Orders list's record of it: a moment after the alarm it also has what the portal knows (the
+  // event's own page, the account holding the tickets).
+  // shortcut: pressed in the first second or two, before the portal has answered, it opens as an order
+  // without them (a Ticketmaster search in the tab in front); wait for the portal here if that bites.
+  openOrder(orderState.orders.find((order) => String(order.id) === id) ?? unacknowledged.get(id));
+});
 
 window.fleet.onOrdersLive((result) => {
   const liveness = $('#orders-live');
@@ -2231,7 +2270,7 @@ window.fleet.onOrdersLive((result) => {
   }
   if (result.fresh?.length) {
     if ($('#orders-sheet').hidden || !document.hasFocus()) $('#orders-tab').classList.add('attention');
-    for (const id of result.fresh) unacknowledged.set(id, result.orders.find((order) => order.id === id));
+    for (const id of result.fresh) unacknowledged.set(String(id), result.orders.find((order) => order.id === id));
     renderOrderAck();
   }
   if (unacknowledged.size && updateInfo.settings.orderAlarm !== false) soundAlarm();
@@ -2441,6 +2480,7 @@ function renderOrders() {
     row.dataset.id = o.id;
     row.classList.toggle('selected', o.id === orderState.selected?.id);
     row.classList.toggle('kb-focus', o.id === orderCursor);
+    row.classList.toggle('alarm', unacknowledged.has(String(o.id)));
     row.classList.add(`order-${o.localStatus ?? 'new'}`);
     const cell = (text, className = '') => Object.assign(document.createElement('td'), { textContent: text ?? '', className });
     // Dedicated narrow cell for the status dot so it stays vertically centered with the row and
@@ -2636,6 +2676,8 @@ function profileHolding(order) {
  */
 function openOrder(order) {
   if (!order?.event_name) return;
+  // Opening a new order answers its alarm.
+  if (unacknowledged.delete(String(order.id))) renderOrderAck();
   // The order stays pinned on a note of its own over every tab, whichever tab it is worked in, beside
   // the notes of the orders opened before it.
   if (!isPinned(order.id)) pinnedOrders.push(order);

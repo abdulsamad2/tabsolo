@@ -150,8 +150,9 @@
       <div id="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
       <div id="order-ack" role="alert" hidden>
         <span class="ack-bell" aria-hidden="true">🔔</span><strong id="order-ack-text"></strong>
-        <button id="order-ack-open" type="button">Open orders</button>
-        <button id="order-ack-btn" type="button" class="primary">Acknowledge</button>
+        <span id="order-ack-events"></span>
+        <button id="order-ack-open" type="button" title="The Orders page, with every order that needs someone">Open orders</button>
+        <button id="order-ack-btn" type="button" title="Stop the alarm without opening anything">Acknowledge</button>
       </div>
       <div id="update-banner" role="status" hidden>
         <span id="update-text"></span>
@@ -173,6 +174,7 @@
           <strong id="order-title"></strong>
           <button type="button" id="order-fold" class="pd-btn" data-action="fold" aria-expanded="true" title="Fold the note down to its title, or open it again">▾</button>
           <button type="button" id="order-unpin" class="pd-btn" data-action="unpin" title="Close this order" aria-label="Close this order" hidden>×</button>
+          <span class="note-seats"></span>
         </header>
         <div id="order-rows"></div>
       </section>
@@ -233,15 +235,13 @@
             <label>Site<input name="site" type="text" spellcheck="false" placeholder="Ticketmaster"></label>
             <label>Full name *<input name="name" type="text" required></label>
           </div>
-          <div class="grid2">
-            <label class="check"><input name="favorite" type="checkbox"><span>★ Favorite</span></label>
-            <label>Homepage URL<input name="url" type="url" spellcheck="false" placeholder="https://www.ticketmaster.com/"></label>
-          </div>
+          <label class="check"><input name="favorite" type="checkbox"><span>★ Favorite</span></label>
+          <label>Homepage URL<input name="url" type="url" spellcheck="false" placeholder="https://www.ticketmaster.com/"></label>
           <div class="grid2">
             <label>Date of birth<input name="dob" type="text" placeholder="MM/DD/YYYY"></label>
             <label>Buyer<input name="buyer" type="text" placeholder="John, Jane"></label>
           </div>
-          <label>Notes<textarea name="notes" rows="2" placeholder="Order numbers, loyalty IDs, anything the autofill shouldn't touch…"></textarea></label>
+          <label>Notes<textarea name="notes" rows="3" placeholder="Order numbers, loyalty IDs, anything the autofill shouldn't touch…"></textarea></label>
           <label>Email (login) *<input name="email" type="email" spellcheck="false" required></label>
           <label>Login password<input name="password" type="password" autocomplete="new-password"></label>
           <label class="check" data-when-saved="password" hidden><input name="clearPassword" type="checkbox"><span>Remove the saved password</span></label>
