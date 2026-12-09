@@ -3963,7 +3963,8 @@ const commands = {
   forward: (tab) => tab.view.webContents.navigationHistory.goForward(),
   navigate: (tab, input) => loadInTab(tab, input),
   // An order's event, from its note, in this tab. Where two orders are for the same event, the one opened here is the one marked.
-  openOrderEvent: (tab, { url, orderId } = {}) => { tab.workingOrder = String(orderId ?? ''); loadInTab(tab, url); },
+  // The event is looked up first, as the auto-opener does, so a search lands on the event's own page.
+  openOrderEvent: async (tab, { url, orderId, event } = {}) => { tab.workingOrder = String(orderId ?? ''); loadInTab(tab, (event && await eventPageURL(event)) || url); },
   screenshot: (tab) => screenshot(tab).catch((error) => dialog.showErrorBox('Screenshot failed', error.message)),
 };
 

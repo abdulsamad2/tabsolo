@@ -2059,7 +2059,7 @@ function onNoteClick(slot, event) {
     command('copy', undefined, value);
     showNotice(`Copied ${label}.`);
   } else if (action === 'open-event') {
-    command('openOrderEvent', undefined, { url: value, orderId: held.order_id ?? held.id });
+    command('openOrderEvent', undefined, { url: value, orderId: held.order_id ?? held.id, event: orderEvent(held, true) });
   } else if (action === 'unpin') {
     pinnedOrders = pinnedOrders.filter((order) => String(order.id) !== String(held.id));
     renderOrderNote();
@@ -2689,7 +2689,7 @@ function openOrder(order) {
     runEventSearch(orderEvent(order, true), holder);
   } else {
     // Nobody to sign in as: no question, it opens in the tab in front, with that tab's account.
-    command('openOrderEvent', undefined, { url: directURLOf(order) ?? `https://www.ticketmaster.com/search?q=${encodeURIComponent(order.event_name)}`, orderId: order.order_id ?? order.id });
+    command('openOrderEvent', undefined, { url: directURLOf(order) ?? `https://www.ticketmaster.com/search?q=${encodeURIComponent(order.event_name)}`, orderId: order.order_id ?? order.id, event: orderEvent(order, true) });
   }
   renderOrderNote();
 }
