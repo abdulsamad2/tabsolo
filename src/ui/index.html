@@ -110,6 +110,7 @@
 
       <p id="launch-error" class="error" role="alert" hidden></p>
       <button type="submit" class="primary">Launch</button>
+      <button type="button" id="clear-all-launch" class="secondary">Clear all sessions and cookies</button>
     </form>
   </main>
 
@@ -135,6 +136,7 @@
         <button id="proxy-toggle" data-cmd="toggleProxy" class="proxy-pill" title="Switch this tab between your local internet and a proxy"></button>
         <button data-cmd="burn" class="burn" title="Switch this tab to a new IP address (keeps you signed in)">New IP</button>
         <button id="clear-tab-btn" class="burn reset" title="Clear this tab's cookies, cache and saved logins, give it a new IP from the pool, and reload">🧹 Clear tab</button>
+        <button id="clear-all-btn" class="burn reset" type="button" title="Delete cookies, site storage, cache and saved logins for every account, every tab, and the Google Sheets sign-in">Clear all</button>
         <button id="group-badge" class="group-badge" hidden title="The group of accounts for this session. It's locked until TabSolo restarts.">
           <span class="group-dot" aria-hidden="true"></span><span class="group-badge-name"></span><span class="group-lock" aria-hidden="true">🔒</span>
         </button>
@@ -493,6 +495,7 @@
         <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">Once zoomed in to the seats: cheapest green, dearest red. Sections and resale seats keep Ticketmaster's own colours. A resale seat's details gain a Fan or Broker badge (our best guess, by the scraper's rules). A folded price key in the corner opens with a click. Works on pages you open after changing it.</small></span></label>
         <label class="check"><input id="setting-throttle-bg" type="checkbox"><span>Rest background tabs (saves CPU)<small class="hint">Tabs you aren't looking at pause their animations and slow their timers, as Chrome does. The tab in front and tabs running a playbook always run at full speed.</small></span></label>
         <label class="check"><input id="setting-fresh-start" type="checkbox"><span>Fresh start: log out when a tab closes<small class="hint">An account stays signed in only while one of its tabs is open. Closing its last tab, or closing TabSolo, deletes that account's cookies and logins. Off: logins are kept for next time. Plain tabs always start fresh.</small></span></label>
+        <button id="clear-all-data" type="button" class="primary-soft">Clear all sessions and cookies</button>
       </section>
 
       <section class="settings-group">

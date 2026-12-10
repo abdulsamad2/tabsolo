@@ -56,6 +56,11 @@ restarts and disables injected page API modifications (including canvas, audio a
 overrides) in all tabs and frames. Cookies, session isolation, proxies and clipboard support are
 preserved; browser identity and proxy-clock settings are unchanged. It is off by default.
 
+Sign-in pages (for example `auth.ticketmaster.com`, `identity.ticketmaster.com`, and a site's
+`/login` path) are not inspected. The page debugger, seat-price network capture and proxy-clock
+override are detached while that document is open, and come back after the tab leaves it. A
+login form that never gets past its spinner is usually that inspection, not a bad field.
+
 This is not an anti-bot bypass and cannot guarantee that Ticketmaster or another site accepts
 an embedded browser. Complete any human-verification challenge yourself. If login still fails,
 try the site's supported browser or contact its support. Start sign-in from the site's own
@@ -65,8 +70,8 @@ Browser identity updates are scoped to cross-origin frames and never pause targe
 Frame identity and clock updates are best-effort after attachment, rather than blocking page
 loading. New tabs also load when proxy-clock matching is disabled.
 Sign-in popups adopt Chromium's existing page instead of creating a replacement, preserving
-their opener connection, session and proxy. Their identity and clock settings are applied after
-the initial load completes.
+their opener connection, session and proxy. Identity and clock settings are applied after the
+popup leaves the sign-in page, not while the form is open.
 
 ## Install
 

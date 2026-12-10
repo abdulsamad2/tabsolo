@@ -4085,3 +4085,7 @@ Promise.all([window.fleet.getInitial(), window.fleet.getSnippets(), window.fleet
   const p = $('#boot')?.querySelector('p');
   if (p) p.textContent = `Couldn't start TabSolo: ${error?.message || 'unknown error'}. Try restarting.`;
 });
+
+for (const id of ['clear-all-data', 'clear-all-btn', 'clear-all-launch']) {
+  document.getElementById(id)?.addEventListener('click', () => window.fleet.command('clearAllBrowsingData'));
+}

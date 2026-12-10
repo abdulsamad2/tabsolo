@@ -42,6 +42,7 @@ const { orderEvent, pageEvent, sameEvent, orderForPage, PAGE_EVENT_SCRIPT } = re
 const { newPrices, addFacets, addStandard, STANDARD_PRICE_READER, buildSeatPriceScript } = require('./seat-prices');
 const { buildRecorderScript } = require('./recorder-script');
 const { buildReplayerScript } = require('./replayer-script');
+const { signInURL } = require('./sign-in');
 const playbooksStore = require('./playbooks');
 const { createLicenseClient } = require('./license/license');
 const { createTelemetryClient, instrumentIpc } = require('./license/telemetry');
@@ -130,14 +131,19 @@ function stealthifySession(ses) {
   // The header lists what navigator.languages reports: Chromium's locale first, then the OS languages.
   try { ses.setUserAgent(CLEAN_USER_AGENT, [...new Set([app.getLocale(), ...app.getPreferredSystemLanguages()])].join(',')); } catch {}
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
-    const headers = details.url.startsWith('https://')
+    // Sign-in documents are not given a Chrome client-hint override. Forcing those brands while the
+    // page debugger is detached makes the header disagree with the page, and dropping hints the site
+    // already asked for is what leaves the login form spinning.
+    const signingIn = signInURL(details.url);
+    const headers = !signingIn && details.url.startsWith('https://')
       ? { 'sec-ch-ua': CH_UA_BRANDS, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': CH_UA_PLATFORM }
       : {};
     for (const [key, value] of Object.entries(details.requestHeaders)) {
       const lower = key.toLowerCase();
-      if (lower === 'user-agent') headers[key] = CLEAN_USER_AGENT;
-      else if (lower === 'sec-ch-ua-full-version-list') headers[key] = CH_UA_FULL;
-      else if (!lower.startsWith('sec-ch-ua')) headers[key] = value;
+      if (lower === 'user-agent') headers[key] = /Electron|TabSolo/i.test(String(value)) || !signingIn ? CLEAN_USER_AGENT : value;
+      else if (!signingIn && (lower === 'sec-ch-ua' || lower === 'sec-ch-ua-mobile' || lower === 'sec-ch-ua-platform')) continue;
+      else if (!signingIn && lower === 'sec-ch-ua-full-version-list') headers[key] = CH_UA_FULL;
+      else headers[key] = value;
     }
     callback({ requestHeaders: headers });
   });
@@ -1235,7 +1241,9 @@ function createTab({ url = config.startURL, opener = null, after = null, select 
 
   if (popup) {
     tab.view.webContents.once('did-finish-load', () => {
-      pushPageUA(tab.view.webContents);
+      const contents = tab.view.webContents;
+      if (holdSignIn(contents, contents.getURL())) return;
+      pushPageUA(contents);
       preparePageClock(tab).catch((error) => notify(`Popup clock setup failed: ${error.message}`));
     });
   } else loadWhenReady(tab, ready, url);
@@ -1687,17 +1695,22 @@ function createView(tab) {
     if (tab.favicon) { tab.favicon = null; sendFavicon(tab); }
     tab.faviconSource = null;
     // about:blank is only the document the timezone override needs before the real page.
-    if (details.url !== 'about:blank') reapplyPageClock(tab);
+    // A sign-in document must not inherit the debugger the previous page was using.
+    if (details.url !== 'about:blank') {
+      if (holdSignIn(contents, details.url)) releasePageDebugger(contents);
+      else reapplyPageClock(tab);
+    }
   });
   // Seat prices (Settings → Browsing): Ticketmaster's own availability data is read as it arrives, through
   // the debugger the page clock already uses, so the page makes no extra request and sees no hook.
   contents.on('did-start-navigation', (details) => {
     if (!current() || !details.isMainFrame || details.isSameDocument) return;
     tab.seatPrices = { ...newPrices(), requests: new Set() };
-    if (!settings.seatPrices || !TICKETMASTER.test(details.url)) {
-      // Off Ticketmaster, the page's network events would otherwise keep streaming to this process for good.
+    if (signInURL(details.url) || !settings.seatPrices || !TICKETMASTER.test(details.url)) {
+      // Off Ticketmaster, and on a sign-in page, network inspection must stop. Auth pages are not seat maps.
       if (tab.networkEvents && contents.debugger.isAttached()) contents.debugger.sendCommand('Network.disable').catch(() => {});
       tab.networkEvents = false;
+      if (signInURL(details.url)) releasePageDebugger(contents);
       return;
     }
     if (!attachPageDebugger(contents)) return;
@@ -1771,6 +1784,10 @@ function createView(tab) {
     maybeAutoOTP(tab);
   });
   contents.on('did-stop-loading', () => { if (current()) maybeAutoOTP(tab); });
+  contents.on('will-redirect', (_event, url, isInPlace, isMainFrame) => {
+    if (!current() || !isMainFrame || isInPlace) return;
+    if (holdSignIn(contents, url)) releasePageDebugger(contents);
+  });
   contents.on('did-start-loading', () => {
     if (!current()) return;
     tab.error = null;
@@ -1940,6 +1957,29 @@ function fallbackZone(tab) {
     || null;
 }
 
+// Pages currently showing a sign-in document. Checked before any debugger command so a clock lookup
+// that finishes late cannot reattach while the form is open.
+const signInTargets = new WeakSet();
+
+function holdSignIn(contents, url) {
+  const hold = signInURL(url);
+  if (contents && !contents.isDestroyed()) {
+    if (hold) signInTargets.add(contents);
+    else if (url && url !== 'about:blank') signInTargets.delete(contents);
+  }
+  return hold;
+}
+
+function pageOnSignIn(contents) {
+  return !!contents && (signInTargets.has(contents) || signInURL(contents.getURL?.()));
+}
+
+/** Drops the page debugger so a sign-in document is not inspected. DevTools the user opened stays. */
+function releasePageDebugger(contents) {
+  if (!contents || contents.isDestroyed() || contents.isDevToolsOpened?.()) return;
+  try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch {}
+}
+
 function attachPageDebugger(contents) {
   if (!contents || contents.isDestroyed()) return false;
   if (contents.debugger.isAttached()) return true;
@@ -1994,7 +2034,7 @@ const uaOverride = () => ({ userAgent: CLEAN_USER_AGENT, userAgentMetadata: uaMe
 
 /** Makes a page (and, through auto-attach, its iframes) identify as Google Chrome. Sent before the first navigation; nothing until the metadata is known. */
 function pushPageUA(contents) {
-  if (!uaMetadata || !contents || contents.isDestroyed() || !attachPageDebugger(contents)) return;
+  if (!uaMetadata || !contents || contents.isDestroyed() || pageOnSignIn(contents) || !attachPageDebugger(contents)) return;
   contents.debugger.sendCommand('Emulation.setUserAgentOverride', uaOverride()).catch(() => {});
   contents.debugger.sendCommand('Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
 }
@@ -2010,7 +2050,7 @@ function prepareChildTarget(tab, contents, params) {
 
 /** Applies `zone` ('' = this computer's clock) to one page. Resolves false if Chromium rejects it. */
 function pushPageZone(contents, zone) {
-  if (!attachPageDebugger(contents)) return Promise.resolve(false);
+  if (pageOnSignIn(contents) || !attachPageDebugger(contents)) return Promise.resolve(false);
   return contents.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: zone || '' })
     .then(() => true)
     .catch(() => false);
@@ -2046,6 +2086,11 @@ async function preparePageClock(tab) {
     if (tab.proxy !== proxy || !tabs.includes(tab)) return;
   }
   tab.timezone = lookedUp;
+  if (pageOnSignIn(contents)) {
+    releasePageDebugger(contents);
+    sendState();
+    return;
+  }
   const zone = settings.matchProxyTimezone && proxy ? (lookedUp || fallbackZone(tab)) : null;
   if (!zone) {
     // Nothing to follow: leave the computer's clock, and don't attach a debugger just to say so.
@@ -2116,9 +2161,15 @@ function loadWhenReady(tab, ready, url) {
     // The page's first script must already see Google Chrome and the proxy's timezone, not this
     // computer's. But a failure here (e.g. the view was swapped mid-lookup) must never strand the gate:
     // the page not loading at all, with refresh dead too, is far worse than a tab on the computer's clock.
-    try { await uaMetadataReady; pushPageUA(tab.view.webContents); } catch {}
+    try { await uaMetadataReady; } catch {}
     if (tab.gate !== gate) return;
-    try { await preparePageClock(tab); } catch {}
+    const contents = tab.view?.webContents;
+    if (holdSignIn(contents, gate.url)) releasePageDebugger(contents);
+    else {
+      try { pushPageUA(contents); } catch {}
+      if (tab.gate !== gate) return;
+      try { await preparePageClock(tab); } catch {}
+    }
     if (tab.gate !== gate) return;
     tab.gate = null;
     loadInTab(tab, gate.url);
@@ -2451,6 +2502,36 @@ function stopTab(tab) {
 }
 
 /** Everything a site has stored in the session: cookies, storage, caches, service workers, logins, connections. */
+/** Clear all: every saved session (accounts, shared, Google Sheets, leftovers on disk), then reloads open tabs. */
+async function clearAllBrowsingData() {
+  if (!win) return;
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning', buttons: ['Clear everything', 'Cancel'], defaultId: 1, cancelId: 1,
+    message: 'Clear every session and cookie?',
+    detail: 'Deletes cookies, site storage, cache and saved logins for every account, every open tab, and the Google Sheets sign-in. Profiles stay. Every account gets signed out.',
+  });
+  if (response !== 0) return;
+  for (const t of tabs) stopTab(t);
+  const dir = path.join(app.getPath('userData'), 'Partitions');
+  let onDisk = [];
+  try { onDisk = await fs.promises.readdir(dir); } catch {}
+  const partitions = new Set([
+    SHARED_PARTITION,
+    SHEETS_PARTITION,
+    ...profiles.map((p) => profilePartition(p.id)),
+    ...tabs.map((t) => t.partition),
+    ...onDisk.map((name) => `persist:${name}`),
+  ]);
+  const results = await Promise.allSettled([
+    wipeSession(session.defaultSession),
+    ...[...partitions].map((p) => wipeSession(session.fromPartition(p))),
+  ]);
+  for (const t of tabs) reloadTab(t);
+  sendState();
+  const failed = results.filter((r) => r.status === 'rejected').length;
+  notify(failed ? `Cleared sessions; ${failed} could not be cleared.` : 'Cleared every session and cookie.');
+}
+
 async function wipeSession(ses) {
   await ses.clearStorageData();
   await Promise.all([
@@ -3946,6 +4027,7 @@ const commands = {
     ? setProfile(tab, arg.profileId ?? null, { url: typeof arg.url === 'string' ? arg.url : null })
     : setProfile(tab, arg)),
   clearProfileCookies: (tab) => clearProfileCookies(tab),
+  clearAllBrowsingData: () => clearAllBrowsingData(),
   clearCookiesOn: async (_tab, ids) => {
     await clearCookiesOnTabs(Array.isArray(ids) ? ids : []); // notifies its own result
   },
@@ -3979,12 +4061,15 @@ const commands = {
   screenshot: (tab) => screenshot(tab).catch((error) => dialog.showErrorBox('Screenshot failed', error.message)),
 };
 
-const TABLESS = new Set(['hardReset', 'searchEvent', 'moreMenu', 'newTab', 'assignProfiles', 'refreshAll', 'burnAll', 'nextTab', 'previousTab', 'endSession', 'closeTabs', 'clearCookiesOn']);
+const TABLESS = new Set(['hardReset', 'searchEvent', 'moreMenu', 'newTab', 'assignProfiles', 'refreshAll', 'burnAll', 'nextTab', 'previousTab', 'endSession', 'closeTabs', 'clearCookiesOn', 'clearAllBrowsingData']);
 
 /** Runs a command against `tabId`, or the selected tab when omitted. */
 function runCommand(name, tabId, arg) {
   const command = commands[name];
-  if (!command || mode !== 'browser') return;
+  if (!command) return;
+  // Usable from the start screen as well as a browsing session.
+  if (name === 'clearAllBrowsingData') return command();
+  if (mode !== 'browser') return;
   if (TABLESS.has(name)) return command(null, arg);
   // A tabId that's given but no longer exists must NOT fall back to the selected tab — a stale id on
   // a destructive command (closeTab, clearProfileCookies, burn…) would hit an unrelated account.
