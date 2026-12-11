@@ -27,7 +27,11 @@ function requestVia(ses, url, proxy, timeout = 6000) {
     request.on('response', (response) => {
       let text = '';
       response.on('data', (chunk) => { text += chunk; });
-      response.on('end', () => { clearTimeout(timer); resolve({ status: response.statusCode, url: finalURL, text }); });
+      response.on('end', () => {
+        clearTimeout(timer);
+        const date = [].concat(response.headers?.date ?? [])[0];
+        resolve({ status: response.statusCode, url: finalURL, text, serverDateMs: Date.parse(date) || null });
+      });
       response.on('error', fail);
     });
     request.on('error', fail);

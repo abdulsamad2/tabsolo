@@ -62,4 +62,47 @@ function majorityZone(zones) {
   return best;
 }
 
-module.exports = { windowsZoneFor, majorityZone };
+// Browser-side clock fix (see main.js "Clock"). The timezone override only relabels the current instant,
+// so when this computer's own clock is wrong the page still shows the wrong time next to a right zone.
+// This measures the computer's error against a trusted server time and shifts Date inside the page to
+// match, without ever changing the computer's clock.
+
+const CLOCK_SKEW_MIN_MS = 30 * 1000; // below this it's Date-header rounding + latency, not a wrong clock.
+
+/** This computer's clock error (ms) vs a trusted server time, or 0 when it's within normal jitter. */
+function clockSkewFrom(serverDateMs, nowMs) {
+  if (!serverDateMs) return 0;
+  const skew = serverDateMs - nowMs;
+  return Math.abs(skew) >= CLOCK_SKEW_MIN_MS ? skew : 0;
+}
+
+/**
+ * A main-world script that advances Date by `skewMs` so the page reads the real time; '' when there's
+ * nothing to fix. instanceof, Date's statics and Date.parse/UTC (absolute, no shift) stay intact; only
+ * "now" moves.
+ */
+function clockShiftSource(skewMs) {
+  if (!skewMs) return '';
+  return `(()=>{const s=${Math.trunc(skewMs)},N=Date.now.bind(Date);try{Date.now=()=>N()+s;`
+    + `globalThis.Date=new Proxy(Date,{construct:(T,a)=>a.length?new T(...a):new T(N()+s)});}catch(e){}})()`;
+}
+
+/**
+ * Minutes behind UTC for `tzId` at `date` — what Date.prototype.getTimezoneOffset returns — DST-aware;
+ * 0 when the zone is unknown. The stealth preload mirrors this algorithm inline (a sandboxed preload
+ * can't require this module); this copy exists so the arithmetic is unit-tested.
+ */
+function tzOffsetMinutes(tzId, date) {
+  try {
+    const name = (new Intl.DateTimeFormat('en-US', { timeZone: tzId, timeZoneName: 'longOffset' })
+      .formatToParts(date).find((p) => p.type === 'timeZoneName') || {}).value || 'GMT';
+    const m = name.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+    if (!m) return 0;
+    const ahead = (m[1] === '-' ? -1 : 1) * (parseInt(m[2], 10) * 60 + (m[3] ? parseInt(m[3], 10) : 0));
+    return -ahead || 0; // normalize -0
+  } catch {
+    return 0;
+  }
+}
+
+module.exports = { windowsZoneFor, majorityZone, clockSkewFrom, clockShiftSource, tzOffsetMinutes, CLOCK_SKEW_MIN_MS };

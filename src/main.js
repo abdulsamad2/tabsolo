@@ -35,6 +35,7 @@ const { checkProxies: checkProxyReputations } = require('./reputation');
 const { createOrderStatusStore } = require('./orderStatus');
 const { checkAll: checkAllAccounts } = require('./accountHealth');
 const { requestVia } = require('./request');
+const { clockSkewFrom, clockShiftSource } = require('./clock');
 const { pathToFileURL } = require('node:url');
 const { ACTIONS, DEFAULT_BY_ID, resolveAccelerators } = require('./shortcuts');
 const { buildSeatMatchScript } = require('./seat-match-script');
@@ -1754,6 +1755,7 @@ function createView(tab) {
     }
   });
   contents.debugger.on('detach', () => {
+    clockShift.delete(contents); // its new-document script went with the session; re-add on reattach.
     if (!current() || contents.isDestroyed() || contents.isDevToolsOpened()) return;
     setTimeout(() => current() && reapplyPageClock(tab), 50);
   });
@@ -1887,9 +1889,25 @@ function validZone(zone) {
 /** GETs JSON through a session (and so its proxy), answering the proxy's login; null on any failure. */
 async function fetchJSONVia(ses, url, proxy) {
   try {
-    return JSON.parse((await requestVia(ses, url, proxy)).text);
+    const res = await requestVia(ses, url, proxy);
+    noteClockSkew(res.serverDateMs);
+    return JSON.parse(res.text);
   } catch {
     return null;
+  }
+}
+
+// This computer's clock error vs real time, learned from the Date header the proxy lookups already get.
+// Pages whose clock follows a proxy are shifted by it (clockShiftSource) so a wrong computer clock still
+// shows the right time next to the proxy's zone; the computer's own clock is never touched.
+let clockSkewMs = 0;
+function noteClockSkew(serverDateMs) {
+  const skew = clockSkewFrom(serverDateMs, Date.now());
+  if (skew === clockSkewMs) return;
+  clockSkewMs = skew;
+  for (const tab of tabs) {
+    const contents = tab.view?.webContents;
+    if (contents && !contents.isDestroyed()) pushPageClockShift(contents, !!tab.pageZone);
   }
 }
 
@@ -2046,6 +2064,36 @@ function prepareChildTarget(tab, contents, params) {
   send('Target.setAutoAttach', AUTO_ATTACH);
   if (uaMetadata) send('Emulation.setUserAgentOverride', uaOverride());
   if (tab.pageZone) send('Emulation.setTimezoneOverride', { timezoneId: tab.pageZone });
+  if (tab.pageZone && settings.matchProxyTimezone && clockSkewMs) {
+    send('Page.enable');
+    send('Page.addScriptToEvaluateOnNewDocument', { source: clockShiftSource(clockSkewMs), runImmediately: true });
+  }
+}
+
+// The clock shift currently installed on a page: { id, skew }. Re-added after a reattach (detach clears it).
+const clockShift = new WeakMap();
+
+/**
+ * Shifts a page's Date by this computer's clock error when `follow` (the tab is on its proxy's clock) and
+ * the error is real, so a wrong computer clock still shows the right time. Removes it otherwise. The
+ * override only relabels the zone; this corrects the absolute time the page reads.
+ */
+// shortcut: main world + its iframes only — Web Workers and performance.timeOrigin keep the computer's
+// clock; widen to workers (CDP has no absolute-time override) if a site is caught cross-checking them.
+async function pushPageClockShift(contents, follow) {
+  if (!contents || contents.isDestroyed() || pageOnSignIn(contents) || !attachPageDebugger(contents)) return;
+  const skew = follow && settings.matchProxyTimezone ? clockSkewMs : 0;
+  const prev = clockShift.get(contents);
+  if ((prev?.skew ?? 0) === skew) return;
+  try {
+    await contents.debugger.sendCommand('Page.enable');
+    if (prev) await contents.debugger.sendCommand('Page.removeScriptToEvaluateOnNewDocument', { identifier: prev.id }).catch(() => {});
+    clockShift.delete(contents);
+    if (skew) {
+      const { identifier } = await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: clockShiftSource(skew), runImmediately: true });
+      clockShift.set(contents, { id: identifier, skew });
+    }
+  } catch {}
 }
 
 /** Applies `zone` ('' = this computer's clock) to one page. Resolves false if Chromium rejects it. */
@@ -2072,37 +2120,48 @@ function setPageZone(contents, zone) {
 }
 
 /**
- * Looks up where this tab's proxy is and makes the page clock follow it, whatever this computer's
- * clock is set to. Tabs with no proxy, and the setting turned off, keep the computer's clock.
- * `tab.timezone` is the looked-up zone (for the panel); `tab.pageZone` is the zone the page sees.
+ * Makes the page clock follow this tab's proxy, whatever this computer's clock is set to. A timezone
+ * set on the profile (the sheet's `timezone` column) is authoritative: deterministic and instant, with
+ * no dependence on a free IP service that may be slow, rate-limited or flapping — which is what holds up
+ * in real use. The proxy's exit IP is looked up only when the profile carries no timezone. Tabs with no
+ * proxy, and the setting turned off, keep the computer's clock.
+ * `tab.timezone` is the zone shown in the panel; `tab.pageZone` is the zone the page sees.
  */
 async function preparePageClock(tab) {
   const contents = tab.view?.webContents;
   if (!contents || contents.isDestroyed()) return;
   const proxy = tab.proxy;
+  const assigned = proxy ? validZone(findProfile(tab.profileId)?.timeZone) : null;
   let lookedUp = null;
   if (proxy) {
-    lookedUp = await Promise.race([proxyZone(proxy), sleep(6000).then(() => null)]);
-    if (tab.proxy !== proxy || !tabs.includes(tab)) return;
+    const pending = proxyZone(proxy); // cached per proxy; also feeds the clock-skew measurement
+    if (assigned) pending.catch(() => {}); // assigned wins, but still learn the skew in the background
+    else {
+      lookedUp = await Promise.race([pending, sleep(6000).then(() => null)]);
+      if (tab.proxy !== proxy || !tabs.includes(tab)) return;
+    }
   }
-  tab.timezone = lookedUp;
+  tab.timezone = assigned || lookedUp;
   if (pageOnSignIn(contents)) {
     releasePageDebugger(contents);
     sendState();
     return;
   }
-  const zone = settings.matchProxyTimezone && proxy ? (lookedUp || fallbackZone(tab)) : null;
+  const zone = settings.matchProxyTimezone && proxy ? (assigned || lookedUp || fallbackZone(tab)) : null;
   if (!zone) {
     // Nothing to follow: leave the computer's clock, and don't attach a debugger just to say so.
     tab.pageZone = null;
-    if (contents.debugger.isAttached()) await setPageZone(contents, '');
+    if (contents.debugger.isAttached()) { await setPageZone(contents, ''); pushPageClockShift(contents, false); }
     sendState();
     return;
   }
   tab.pageZone = zone;
-  const applied = await setPageZone(contents, zone);
+  // Force it: the override is sent and applies on the next navigation even when the confirmation races
+  // out on a slow PC, and reapplyPageClock re-pushes it each navigation, so never drop a tab with a
+  // known proxy zone back to this computer's clock just because the ack was slow.
+  await setPageZone(contents, zone);
   if (tab.proxy !== proxy || !tabs.includes(tab)) return;
-  tab.pageZone = applied ? zone : null;
+  pushPageClockShift(contents, true);
   sendState();
 }
 
@@ -2112,6 +2171,7 @@ function reapplyPageClock(tab) {
   if (!contents || contents.isDestroyed() || contents.isDevToolsOpened?.()) return;
   const zone = settings.matchProxyTimezone ? (tab.pageZone || '') : '';
   if (!zone && !contents.debugger.isAttached()) return;
+  pushPageClockShift(contents, !!zone);
   pushPageZone(contents, zone).then((ok) => {
     if (!ok && zone && tabs.includes(tab) && tab.view?.webContents === contents) {
       tab.pageZone = null;
@@ -5033,6 +5093,22 @@ function startAutoUpdater() {
   ipcMain.handle('settings:save', (_event, input) => saveSettings(input));
   ipcMain.on('browser:native-page-apis', (event) => {
     event.returnValue = settings.nativePageAPIs;
+  });
+
+  // A sign-in page gets no CDP overrides (its debugger is detached so the form isn't inspected), so the
+  // preload reapplies the proxy's timezone in JS instead — only here, only on a real sign-in page. That
+  // closes the biggest login tell: a clock that doesn't match the proxy IP. Every other page uses the
+  // clean CDP override and gets '' here (no JS patch).
+  // ua is held at null: making the sign-in brands Google Chrome (to stop the Chrome→Chromium flip) also
+  // forces client-hint headers the old code avoided, which can spin a login form — enable only after a
+  // real sign-in is tested (the preload already carries the matching userAgentData patch).
+  ipcMain.on('browser:signin-identity', (event) => {
+    const signin = pageOnSignIn(event.sender);
+    const tab = signin ? tabs.find((t) => t.view?.webContents === event.sender) : null;
+    event.returnValue = {
+      zone: (tab && tab.proxy && settings.matchProxyTimezone && validZone(tab.timezone)) || '',
+      ua: null,
+    };
   });
 
   if (!app.isPackaged) {

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { windowsZoneFor, majorityZone } = require('../src/clock');
+const { windowsZoneFor, majorityZone, clockSkewFrom, clockShiftSource, tzOffsetMinutes } = require('../src/clock');
 
 test('US, Canadian and common zones map to their Windows timezone ids', () => {
   assert.equal(windowsZoneFor('America/New_York'), 'Eastern Standard Time');
@@ -23,4 +23,40 @@ test('the clock follows where most proxies are; the first seen wins a tie', () =
   assert.equal(majorityZone(['America/Denver', 'America/Chicago']), 'America/Denver');
   assert.equal(majorityZone([null, null]), null);
   assert.equal(majorityZone([]), null);
+});
+
+test('clock skew ignores header jitter but reports a genuinely wrong computer clock', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(clockSkewFrom(now + 2_000, now), 0, 'a 2s difference is rounding + latency, not skew');
+  assert.equal(clockSkewFrom(now + 5 * 60_000, now), 5 * 60_000, 'a 5-minute-fast clock is reported');
+  assert.equal(clockSkewFrom(now - 3 * 3_600_000, now), -3 * 3_600_000, 'a 3-hour-slow clock is reported');
+  assert.equal(clockSkewFrom(null, now), 0, 'no server time, no skew');
+});
+
+test('the clock-shift script advances Date only when there is a real skew', () => {
+  assert.equal(clockShiftSource(0), '', 'nothing to fix, nothing injected');
+  const src = clockShiftSource(120_000);
+  assert.match(src, /const s=120000/, 'carries the skew');
+  assert.match(src, /Date\.now=\(\)=>N\(\)\+s/, 'moves Date.now by the skew');
+  // It runs as a page script and leaves the right-now reading shifted by the skew. The script reassigns
+  // the global Date, so save and restore it here to keep the shift inside this test.
+  const realDate = globalThis.Date, realNow = realDate.now;
+  try {
+    const now = realNow();
+    const shifted = new Function(`${src}; return Date.now()`)();
+    assert.ok(Math.abs(shifted - (now + 120_000)) < 2_000, `Date.now shifted ~120s: ${shifted - now}`);
+  } finally {
+    globalThis.Date = realDate;
+    realDate.now = realNow;
+  }
+});
+
+test('tzOffsetMinutes gives DST-aware minutes behind UTC (what a sign-in page must report)', () => {
+  assert.equal(tzOffsetMinutes('America/New_York', new Date('2026-01-15T12:00:00Z')), 300, 'EST = UTC-5');
+  assert.equal(tzOffsetMinutes('America/New_York', new Date('2026-07-15T12:00:00Z')), 240, 'EDT = UTC-4');
+  assert.equal(tzOffsetMinutes('America/Chicago', new Date('2026-01-15T12:00:00Z')), 360, 'CST = UTC-6');
+  assert.equal(tzOffsetMinutes('Asia/Kolkata', new Date('2026-01-15T12:00:00Z')), -330, 'IST = UTC+5:30');
+  assert.equal(tzOffsetMinutes('Asia/Seoul', new Date('2026-01-15T12:00:00Z')), -540, 'KST = UTC+9');
+  assert.equal(tzOffsetMinutes('UTC', new Date('2026-01-15T12:00:00Z')), 0);
+  assert.equal(tzOffsetMinutes('Mars/Olympus', new Date()), 0, 'unknown zone → 0');
 });

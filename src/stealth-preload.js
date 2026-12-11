@@ -77,6 +77,24 @@ const seedRaw = seedArg ? seedArg.slice('--fleet-seed='.length) : '1';
 // seed can't turn this inline interpolation into webFrame.executeJavaScript string injection.
 const seedHex = /^[0-9a-f]{1,16}$/i.test(seedRaw) ? seedRaw : '1';
 
+// On a sign-in page the CDP overrides are absent (debugger detached), so main hands us the proxy's
+// timezone and the Google Chrome identity to reapply in JS (see the Timezone and Identity sections
+// below). Both empty on every other page, where the clean CDP overrides already apply. The zone is
+// validated to an IANA id and the identity embedded as JSON.parse('…') so neither can break out of the
+// injected string literal.
+let signinZone = '';
+let uaExpr = 'null';
+try {
+  const id = ipcRenderer.sendSync('browser:signin-identity');
+  if (id && typeof id === 'object') {
+    if (typeof id.zone === 'string' && /^[A-Za-z0-9+_/-]{1,64}$/.test(id.zone)) signinZone = id.zone;
+    if (id.ua && Array.isArray(id.ua.brands)) {
+      const json = JSON.stringify(id.ua).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      uaExpr = `JSON.parse('${json}')`;
+    }
+  }
+} catch (_) {}
+
 // Read on every navigation, including subframes, so changing the setting only needs a reload.
 // The isolated-world bridges above stay available in either mode.
 if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScript(`
@@ -378,6 +396,83 @@ if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScrip
           return data;
         });
       }
+    } catch (_) {}
+
+    // ----- Google Chrome identity on sign-in pages -------------------------------------------
+    // Login pages are denied the page debugger, so without this navigator.userAgentData reverts to
+    // Electron's Chromium brands while the rest of the session reports Google Chrome — the Chrome→Chromium
+    // flip at login that sites flag. Main sends the same metadata the CDP override uses; this reports it
+    // with no debugger. null (and skipped) on every other page, where the CDP override already applies.
+    const UA = ${uaExpr};
+    if (UA && Array.isArray(UA.brands)) try {
+      const brands = UA.brands;
+      const full = {
+        architecture: UA.architecture || '', bitness: UA.bitness || '', brands: brands,
+        formFactors: UA.formFactors, fullVersionList: UA.fullVersionList || brands,
+        mobile: !!UA.mobile, model: UA.model || '', platform: UA.platform || '',
+        platformVersion: UA.platformVersion || '', wow64: !!UA.wow64,
+        uaFullVersion: (UA.fullVersionList || []).reduce((v, b) => b.brand === 'Google Chrome' ? b.version : v, ''),
+      };
+      // Give it the real prototype when present so instanceof NavigatorUAData and the [object
+      // NavigatorUAData] tag still hold; fall back to a plain object otherwise.
+      const proto = (typeof NavigatorUAData !== 'undefined' && NavigatorUAData.prototype) || Object.prototype;
+      const uad = Object.assign(Object.create(proto), {
+        brands: brands, mobile: !!UA.mobile, platform: UA.platform || '',
+        getHighEntropyValues: asNative(function getHighEntropyValues(hints) {
+          const out = { brands: brands, mobile: !!UA.mobile, platform: UA.platform || '' };
+          (hints || []).forEach((h) => { if (h in full && full[h] !== undefined) out[h] = full[h]; });
+          return Promise.resolve(out);
+        }, 'function getHighEntropyValues() { [native code] }'),
+        toJSON: asNative(function toJSON() { return { brands: brands, mobile: !!UA.mobile, platform: UA.platform || '' }; }, 'function toJSON() { [native code] }'),
+      });
+      Object.defineProperty(Navigator.prototype, 'userAgentData', {
+        get: asNative(function userAgentData() { return uad; }, 'function get userAgentData() { [native code] }'),
+        configurable: true, enumerable: true,
+      });
+    } catch (_) {}
+
+    // ----- Timezone on sign-in pages ---------------------------------------------------------
+    // Login pages are deliberately denied the page debugger (an inspected form often never finishes
+    // drawing), which also denies them the CDP timezone override every other page gets. Without it the
+    // page reads THIS computer's clock, so a US proxy with a non-US clock is a textbook bot signal —
+    // captcha, "suspicious activity". Main passes the proxy's zone here only for sign-in pages. Intl,
+    // the toLocale* methods, getTimezoneOffset and the Date string methods are all moved to that zone
+    // together so they can't contradict each other. Mirrors clock.js tzOffsetMinutes (unit-tested there).
+    const TZ = '${signinZone}';
+    if (TZ) try {
+      const OrigDTF = Intl.DateTimeFormat;
+      const partsIn = (date, opts) => new OrigDTF('en-US', Object.assign({ timeZone: TZ }, opts)).formatToParts(date);
+      const offsetMinutes = (date) => {
+        try {
+          const n = (partsIn(date, { timeZoneName: 'longOffset' }).find((p) => p.type === 'timeZoneName') || {}).value || 'GMT';
+          const m = n.match(/GMT([+-])(\\d{1,2})(?::(\\d{2}))?/);
+          if (!m) return 0;
+          const ahead = (m[1] === '-' ? -1 : 1) * (parseInt(m[2], 10) * 60 + (m[3] ? parseInt(m[3], 10) : 0));
+          return -ahead || 0;
+        } catch (_) { return 0; }
+      };
+      const withTZ = (args) => { const o = args[1] ? Object.assign({}, args[1]) : {}; if (!o.timeZone) o.timeZone = TZ; return [args[0], o]; };
+      Intl.DateTimeFormat = new Proxy(OrigDTF, {
+        construct: (t, a) => Reflect.construct(t, withTZ(a)),
+        apply: (t, self, a) => t.apply(self, withTZ(a)),
+      });
+      for (const nm of ['toLocaleString', 'toLocaleTimeString', 'toLocaleDateString']) {
+        if (typeof Date.prototype[nm] === 'function') {
+          Date.prototype[nm] = native(Date.prototype[nm], (target, self, a) => applyNative(target, self, withTZ(a)));
+        }
+      }
+      Date.prototype.getTimezoneOffset = native(Date.prototype.getTimezoneOffset, (target, self) => offsetMinutes(self));
+      const offStr = (date) => { const o = offsetMinutes(date), a = Math.abs(o), s = o <= 0 ? '+' : '-'; return 'GMT' + s + String((a / 60) | 0).padStart(2, '0') + String(a % 60).padStart(2, '0'); };
+      const field = (date) => {
+        const p = {};
+        for (const part of partsIn(date, { weekday: 'short', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZoneName: 'long' })) p[part.type] = part.value;
+        if (p.hour === '24') p.hour = '00';
+        return p;
+      };
+      const invalid = (self) => !(self instanceof Date) || isNaN(self.getTime());
+      Date.prototype.toString = native(Date.prototype.toString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year + ' ' + p.hour + ':' + p.minute + ':' + p.second + ' ' + offStr(self) + ' (' + (p.timeZoneName || '') + ')'; });
+      Date.prototype.toDateString = native(Date.prototype.toDateString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year; });
+      Date.prototype.toTimeString = native(Date.prototype.toTimeString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.hour + ':' + p.minute + ':' + p.second + ' ' + offStr(self) + ' (' + (p.timeZoneName || '') + ')'; });
     } catch (_) {}
 
   })();
