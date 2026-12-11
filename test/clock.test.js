@@ -33,6 +33,30 @@ test('clock skew ignores header jitter but reports a genuinely wrong computer cl
   assert.equal(clockSkewFrom(null, now), 0, 'no server time, no skew');
 });
 
+test('a wrong clock read again is the same error, not a new one', () => {
+  const now = 1_800_000_000_000;
+  const current = 120_000;
+  assert.equal(clockSkewFrom(now + 119_240, now, current), current, 'rounding and latency: the error in use stays');
+  assert.equal(clockSkewFrom(now + 126_000, now, current), current, 'a slow trip through the proxy is not a new error');
+  assert.equal(clockSkewFrom(null, now, current), current, 'a reply with no Date header changes nothing');
+  assert.equal(clockSkewFrom(now + 900, now, current), 0, 'the clock was put right: no error');
+  assert.equal(clockSkewFrom(now + 3_600_000, now, current), 3_600_000, 'the clock really moved: the new error');
+});
+
+test('a page shifted once is not shifted again', () => {
+  // Sent again with a slightly different error (as every later lookup used to), the script must leave
+  // the page alone; it used to add the error a second time, and again on each further lookup.
+  const realDate = globalThis.Date, realNow = realDate.now;
+  try {
+    const now = realNow();
+    const shifted = new Function(`${clockShiftSource(120_000)}; ${clockShiftSource(119_300)}; ${clockShiftSource(120_700)}; return [Date.now(), new Date().getTime()]`)();
+    for (const value of shifted) assert.ok(Math.abs(value - (now + 120_000)) < 2_000, `shifted once, ~120s: ${value - now}`);
+  } finally {
+    globalThis.Date = realDate;
+    realDate.now = realNow;
+  }
+});
+
 test('the clock-shift script advances Date only when there is a real skew', () => {
   assert.equal(clockShiftSource(0), '', 'nothing to fix, nothing injected');
   const src = clockShiftSource(120_000);

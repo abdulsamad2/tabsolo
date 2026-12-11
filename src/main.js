@@ -1938,7 +1938,7 @@ async function fetchJSONVia(ses, url, proxy) {
 // shows the right time next to the proxy's zone; the computer's own clock is never touched.
 let clockSkewMs = 0;
 function noteClockSkew(serverDateMs) {
-  const skew = clockSkewFrom(serverDateMs, Date.now());
+  const skew = clockSkewFrom(serverDateMs, Date.now(), clockSkewMs); // the same error read again is not a change
   if (skew === clockSkewMs) return;
   clockSkewMs = skew;
   for (const tab of tabs) {

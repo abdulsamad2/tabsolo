@@ -69,21 +69,29 @@ function majorityZone(zones) {
 
 const CLOCK_SKEW_MIN_MS = 30 * 1000; // below this it's Date-header rounding + latency, not a wrong clock.
 
-/** This computer's clock error (ms) vs a trusted server time, or 0 when it's within normal jitter. */
-function clockSkewFrom(serverDateMs, nowMs) {
-  if (!serverDateMs) return 0;
+/**
+ * This computer's clock error (ms) vs a trusted server time, or 0 when it's within normal jitter.
+ * `current` is the error already in use. Two readings of one wrong clock are never equal (the header is
+ * rounded to a second and the trip through the proxy varies), so a reading within jitter of `current`
+ * returns `current` itself: taking each as a new error re-applied the shift to every open page on every
+ * lookup. A reply with no Date header says nothing about the clock.
+ */
+function clockSkewFrom(serverDateMs, nowMs, current = 0) {
+  if (!serverDateMs) return current;
   const skew = serverDateMs - nowMs;
+  if (Math.abs(skew - current) < CLOCK_SKEW_MIN_MS) return current;
   return Math.abs(skew) >= CLOCK_SKEW_MIN_MS ? skew : 0;
 }
 
 /**
  * A main-world script that advances Date by `skewMs` so the page reads the real time; '' when there's
  * nothing to fix. instanceof, Date's statics and Date.parse/UTC (absolute, no shift) stay intact; only
- * "now" moves.
+ * "now" moves. A document is shifted once: sent again with a new error it would shift the already
+ * shifted clock, so a page whose Date.now is no longer the built-in one is left as it is.
  */
 function clockShiftSource(skewMs) {
   if (!skewMs) return '';
-  return `(()=>{const s=${Math.trunc(skewMs)},N=Date.now.bind(Date);try{Date.now=()=>N()+s;`
+  return `(()=>{if(Date.now.name!=='now')return;const s=${Math.trunc(skewMs)},N=Date.now.bind(Date);try{Date.now=()=>N()+s;`
     + `globalThis.Date=new Proxy(Date,{construct:(T,a)=>a.length?new T(...a):new T(N()+s)});}catch(e){}})()`;
 }
 
