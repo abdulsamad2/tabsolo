@@ -37,11 +37,14 @@ const proxy = http.createServer((req, res) => {
     return;
   }
   const cookie = /visitor=(\w+)/.exec(req.headers.cookie ?? '')?.[1] ?? null;
-  requests.push({ user, cookie });
+  const sid = /sid=(\w+)/.exec(req.headers.cookie ?? '')?.[1] ?? null;
+  requests.push({ user, cookie, sid });
+  const visitor = crypto.randomUUID().slice(0, 6);
   res.writeHead(200, {
     'content-type': 'text/html',
-    // Long-lived, so it would survive a restart if (and only if) the session is persistent.
-    ...(cookie ? {} : { 'set-cookie': `visitor=${crypto.randomUUID().slice(0, 6)}; Path=/; Max-Age=86400` }),
+    // visitor is long-lived, so it would survive a restart if (and only if) the session is persistent.
+    // sid has no expiry date, the way Ticketmaster holds a login: Chromium alone would end it with the app.
+    ...(cookie ? {} : { 'set-cookie': [`visitor=${visitor}; Path=/; Max-Age=86400`, `sid=${visitor}; Path=/; HttpOnly`] }),
   });
   res.end(`<title>${user}</title>`);
 });
@@ -170,6 +173,7 @@ app.whenReady().then(async () => {
     } else {
       const expected = JSON.parse(fs.readFileSync(path.join(userData, 'expected.json'), 'utf8'));
       results.alphaAfterRestart = await assign(tabIds[0], 'Alpha');
+      assert.equal(requests.at(-1).sid, expected.alpha, "Alpha's login cookie with no expiry date is kept across a restart too");
       results.bravoAfterRestart = await assign(tabIds[1], 'Bravo');
       assert.equal(results.alphaAfterRestart, expected.alpha, 'Alpha is still logged in after a restart');
       assert.equal(results.bravoAfterRestart, expected.bravo, 'Bravo is still logged in after a restart');

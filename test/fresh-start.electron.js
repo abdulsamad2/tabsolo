@@ -14,7 +14,8 @@ const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-fresh-'));
 app.setPath('userData', userData);
 
 const server = http.createServer((_req, res) => {
-  res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'login=yes; Path=/; Max-Age=86400' });
+  // sid has no expiry date, the way many sites hold a login: Chromium ends it with the app unless it is kept.
+  res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': ['login=yes; Path=/; Max-Age=86400', 'sid=1; Path=/; HttpOnly'] });
   res.end('<title>signed in</title>ok');
 });
 
@@ -47,6 +48,11 @@ app.whenReady().then(async () => {
     const loggedIn = async () => (await shared.cookies.get({ name: 'login' })).length > 0;
     await waitFor(loggedIn, 'the login cookie');
     await waitFor(() => ui(`[...document.querySelectorAll('.tab .title')].every((e) => e.textContent === 'signed in') && document.querySelectorAll('.tab').length === 2`), 'both tabs loaded');
+
+    // A kept login includes the cookie with no expiry date: it is given one. Fresh start leaves it to end with the app.
+    const sidKept = async () => (await shared.cookies.get({ name: 'sid' }))[0]?.session === false;
+    if (FRESH) { await sleep(3500); assert.equal(await sidKept(), false, 'fresh start does not keep a cookie the site meant to end'); }
+    else await waitFor(sidKept, 'the login cookie with no expiry date to be kept');
 
     // Closing one of two tabs on the account keeps the login either way.
     const ids = await ui(`[...document.querySelectorAll('.tab')].map((e) => e.dataset.id)`);

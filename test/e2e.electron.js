@@ -54,6 +54,12 @@ const proxy = http.createServer((req, res) => {
     res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'));
     return;
   }
+  // A sign-in that sends the browser back to the site, as a real login does once it succeeds.
+  if (req.url.endsWith('/signin/return')) {
+    res.writeHead(302, { location: 'http://fleet-e2e.example/after-redirect' });
+    res.end();
+    return;
+  }
   const cookie = /visitor=(\w+)/.exec(req.headers.cookie ?? '')?.[1] ?? null;
   requests.push({ user, cookie, path: new URL(req.url).pathname, language: req.headers['accept-language'], ua: req.headers['user-agent'] });
   res.writeHead(200, {
@@ -538,13 +544,13 @@ app.whenReady().then(async () => {
       if (exceptionDetails) throw new Error(result.description || exceptionDetails.text);
       return result.value;
     });
-    // Every page and its workers say Google Chrome (Electron alone would say Chromium) with a clean user agent.
+    // Every page and its workers say plain Chromium (never Google Chrome) with a clean user agent (no "Electron").
     results.identity = await waitFor(() => seatPage(`new Promise((done, reject) => {
       const w = new Worker(URL.createObjectURL(new Blob(['postMessage(navigator.userAgentData.brands.map((b) => b.brand))'], { type: 'text/javascript' })));
       w.onerror = (e) => reject(new Error(e.message));
       w.onmessage = (e) => { w.terminate(); done({ page: navigator.userAgentData.brands.map((b) => b.brand), worker: e.data, ua: navigator.userAgent }); };
     })`), 'the page identity');
-    assert.ok(results.identity.page.includes('Google Chrome') && results.identity.worker.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
+    assert.ok(results.identity.page.includes('Chromium') && !results.identity.page.includes('Google Chrome') && results.identity.worker.includes('Chromium') && !results.identity.worker.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
     const seatColours = () => seatPage(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
     const green = ['#0b6b34', 'rgb(11, 107, 52)'];
@@ -1031,22 +1037,24 @@ app.whenReady().then(async () => {
       `homepage only through Delta's pinned pool proxy: ${JSON.stringify(homeHits)}`);
 
     // The clock: each page follows its own proxy, not this computer's timezone and not one zone shared
-    // by every tab. The panel shows the looked-up zone and stays quiet when the page clock matches it.
+    // by every tab. An account's own timezone (Delta's) wins over the one looked up for its proxy's IP
+    // (America/Chicago). The panel shows that zone and stays quiet when the page clock matches it.
+    const deltaZone = 'America/Denver';
     const computerZone = await win.webContents.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone');
     const zonePage = await waitFor(() => pageViews().find((v) => v.getVisible())?.webContents, 'visible page');
-    assert.equal(await zonePage.executeJavaScript('window.firstZone'), 'America/Chicago', 'the page clock follows the proxy, not this computer');
-    await waitFor(() => ui(`[...document.querySelectorAll('#profile-details .pd-row')].some((r) => r.textContent.includes('Timezone') && r.querySelector('input').value === 'America/Chicago')`), "Delta's proxy timezone in the panel");
+    assert.equal(await zonePage.executeJavaScript('window.firstZone'), deltaZone, 'the page clock follows the proxy, not this computer');
+    await waitFor(() => ui(`[...document.querySelectorAll('#profile-details .pd-row')].some((r) => r.textContent.includes('Timezone') && r.querySelector('input').value === ${JSON.stringify(deltaZone)})`), "Delta's timezone in the panel");
     assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, 'page clock matches the proxy: no warning');
     assert.ok(tzLookups.includes(deltaUser), "looked up through the tab's own proxy");
     const lookupsBefore = tzLookups.length;
     await run('reload');
     await waitFor(() => !zonePage.isLoading(), 'reloaded');
     assert.equal(tzLookups.length, lookupsBefore, 'cached per proxy');
-    assert.equal(await zonePage.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/Chicago', 'reload keeps the proxy clock');
+    assert.equal(await zonePage.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), deltaZone, 'reload keeps the proxy clock');
     await ui(`window.fleet.saveSettings({ matchProxyTimezone: false })`);
     await waitFor(() => zonePage.executeJavaScript(`Intl.DateTimeFormat().resolvedOptions().timeZone === ${JSON.stringify(computerZone)}`), "turning it off uses this computer's clock");
     await ui(`window.fleet.saveSettings({ matchProxyTimezone: true })`);
-    await waitFor(() => zonePage.executeJavaScript(`Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/Chicago'`), 'turning it on follows the proxy again');
+    await waitFor(() => zonePage.executeJavaScript(`Intl.DateTimeFormat().resolvedOptions().timeZone === ${JSON.stringify(deltaZone)}`), 'turning it on follows the proxy again');
 
     // Fill & next fills the form and presses its Continue button.
     await run('navigate', 'http://fleet-e2e.example/signin');
@@ -1054,6 +1062,11 @@ app.whenReady().then(async () => {
       const v = pageViews().find((view) => view.getVisible())?.webContents;
       return v && !v.isLoading() && v.getURL().endsWith('/signin') && v;
     }, 'sign-in page');
+    // A sign-in page is not inspected, yet it is on its proxy's clock too, and the panel knows it is.
+    assert.equal(signin.debugger.isAttached(), false, 'a sign-in page has no page debugger');
+    assert.equal(await signin.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), deltaZone, 'a sign-in page follows the proxy clock');
+    await new Promise((resolve) => setTimeout(resolve, 300)); // past the re-apply that follows the debugger leaving
+    assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, 'no clock warning on a sign-in page');
     results.fillNext = await ui(`window.fleet.invoke('autofillSubmit', undefined, 0)`);
     assert.equal(results.fillNext.submitted, 'Continue', JSON.stringify(results.fillNext));
     await waitFor(() => signin.executeJavaScript('window.clicks.length === 1'), 'button clicked');
@@ -1101,6 +1114,8 @@ app.whenReady().then(async () => {
     await run('reload');
     await waitFor(() => !signin.isLoading(), 'native sign-in reload');
     assert.deepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'canvas rendering and readback stay unmodified');
+    assert.equal(await signin.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), deltaZone, 'the clock setting is unchanged by native page APIs, on a sign-in page too');
+    assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, 'no clock warning with native page APIs');
     assert.equal(await signin.executeJavaScript(`(() => {
       const buffer = new AudioBuffer({ length: 128, sampleRate: 44100 });
       return [...buffer.getChannelData(0)].every((sample) => sample === 0);
@@ -1117,6 +1132,17 @@ app.whenReady().then(async () => {
     await run('reload');
     await waitFor(() => !signin.isLoading(), 'compatibility disabled reload');
     assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'disabling compatibility restores existing behavior');
+
+    // Leaving a sign-in page puts the proxy's clock back before the next page's first script runs: by a
+    // link, and by the redirect a finished login answers with.
+    for (const [how, path, lands] of [['a link', '/after-link', '/after-link'], ['a redirect', '/signin/return', '/after-redirect']]) {
+      signin.executeJavaScript(`location.href = ${JSON.stringify(path)}`).catch(() => {});
+      await waitFor(() => !signin.isLoading() && signin.getURL().endsWith(lands), `left the sign-in page by ${how}`);
+      assert.equal(await signin.executeJavaScript('window.firstZone'), deltaZone, `the page after a sign-in is on the proxy clock (${how})`);
+      assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, `no clock warning after a sign-in (${how})`);
+      await run('navigate', 'http://fleet-e2e.example/signin');
+      await waitFor(() => !signin.isLoading() && signin.getURL().endsWith('/signin'), 'back on the sign-in page');
+    }
 
     // Groups never mix: an account moved to another group is signed out of its tab.
     await waitFor(() => ui(`document.querySelector('.picker-label')?.textContent === 'Delta'`), 'delta tab selected');

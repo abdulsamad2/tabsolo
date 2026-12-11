@@ -77,29 +77,24 @@ const seedRaw = seedArg ? seedArg.slice('--fleet-seed='.length) : '1';
 // seed can't turn this inline interpolation into webFrame.executeJavaScript string injection.
 const seedHex = /^[0-9a-f]{1,16}$/i.test(seedRaw) ? seedRaw : '1';
 
-// On a sign-in page the CDP overrides are absent (debugger detached), so main hands us the proxy's
-// timezone and the Google Chrome identity to reapply in JS (see the Timezone and Identity sections
-// below). Both empty on every other page, where the clean CDP overrides already apply. The zone is
-// validated to an IANA id and the identity embedded as JSON.parse('…') so neither can break out of the
-// injected string literal.
+// On a sign-in page the CDP overrides are absent (debugger detached), so main hands us the tab's
+// timezone and this computer's clock error to apply in the page (SIGN_IN below). Both empty on every
+// other page, where the clean CDP overrides already apply. The zone is validated to an IANA id and the
+// error to a bounded integer so neither can break out of the injected script.
 let signinZone = '';
-let uaExpr = 'null';
+let signinSkew = 0;
 try {
   const id = ipcRenderer.sendSync('browser:signin-identity');
   if (id && typeof id === 'object') {
     if (typeof id.zone === 'string' && /^[A-Za-z0-9+_/-]{1,64}$/.test(id.zone)) signinZone = id.zone;
-    if (id.ua && Array.isArray(id.ua.brands)) {
-      const json = JSON.stringify(id.ua).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      uaExpr = `JSON.parse('${json}')`;
-    }
+    // ms the computer's clock is wrong by; bounded to ~10 years so a bad value can't corrupt the inlined literal.
+    if (typeof id.skew === 'number' && isFinite(id.skew) && Math.abs(id.skew) < 3.2e11) signinSkew = Math.trunc(id.skew);
   }
 } catch (_) {}
 
-// Read on every navigation, including subframes, so changing the setting only needs a reload.
-// The isolated-world bridges above stay available in either mode.
-if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScript(`
-  (() => {
-    const SEED = parseInt('${seedHex}', 16) || 1;
+// The injected script comes in three parts, put together at the end of this file, so a page gets only
+// the parts it needs. MASKING is what lets a replaced function still read as native; both others use it.
+const MASKING = `
     // ----- Native-looking toString plumbing -----------------------------------------------------
     // Chrome's getters stringify as "function get <name>() { [native code] }". A naive patch leaves
     // our fake getters as "() => false", which fp-collect prints under navigatorPrototype and uses as
@@ -146,7 +141,11 @@ if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScrip
       win.Function.prototype.toString = proxy;
     };
     try { maskRealm(window); } catch (_) {}
+`;
 
+// PAGE_APIS: the window.chrome, canvas, window-size and audio changes. Settings → Native page APIs turns these off.
+const PAGE_APIS = `
+    const SEED = parseInt('${seedHex}', 16) || 1;
     // ----- window.chrome.* ---------------------------------------------------------------------
     // Stock Chrome on a regular page exposes chrome.app, chrome.csi, chrome.loadTimes and chrome.runtime
     // (chrome.webstore went in Chrome 76). The methods are callable but mostly inert without an extension context.
@@ -397,40 +396,11 @@ if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScrip
         });
       }
     } catch (_) {}
+`;
 
-    // ----- Google Chrome identity on sign-in pages -------------------------------------------
-    // Login pages are denied the page debugger, so without this navigator.userAgentData reverts to
-    // Electron's Chromium brands while the rest of the session reports Google Chrome — the Chrome→Chromium
-    // flip at login that sites flag. Main sends the same metadata the CDP override uses; this reports it
-    // with no debugger. null (and skipped) on every other page, where the CDP override already applies.
-    const UA = ${uaExpr};
-    if (UA && Array.isArray(UA.brands)) try {
-      const brands = UA.brands;
-      const full = {
-        architecture: UA.architecture || '', bitness: UA.bitness || '', brands: brands,
-        formFactors: UA.formFactors, fullVersionList: UA.fullVersionList || brands,
-        mobile: !!UA.mobile, model: UA.model || '', platform: UA.platform || '',
-        platformVersion: UA.platformVersion || '', wow64: !!UA.wow64,
-        uaFullVersion: (UA.fullVersionList || []).reduce((v, b) => b.brand === 'Google Chrome' ? b.version : v, ''),
-      };
-      // Give it the real prototype when present so instanceof NavigatorUAData and the [object
-      // NavigatorUAData] tag still hold; fall back to a plain object otherwise.
-      const proto = (typeof NavigatorUAData !== 'undefined' && NavigatorUAData.prototype) || Object.prototype;
-      const uad = Object.assign(Object.create(proto), {
-        brands: brands, mobile: !!UA.mobile, platform: UA.platform || '',
-        getHighEntropyValues: asNative(function getHighEntropyValues(hints) {
-          const out = { brands: brands, mobile: !!UA.mobile, platform: UA.platform || '' };
-          (hints || []).forEach((h) => { if (h in full && full[h] !== undefined) out[h] = full[h]; });
-          return Promise.resolve(out);
-        }, 'function getHighEntropyValues() { [native code] }'),
-        toJSON: asNative(function toJSON() { return { brands: brands, mobile: !!UA.mobile, platform: UA.platform || '' }; }, 'function toJSON() { [native code] }'),
-      });
-      Object.defineProperty(Navigator.prototype, 'userAgentData', {
-        get: asNative(function userAgentData() { return uad; }, 'function get userAgentData() { [native code] }'),
-        configurable: true, enumerable: true,
-      });
-    } catch (_) {}
-
+// SIGN_IN: the proxy's clock on a sign-in page. It is the clock setting, not a page API change, so it
+// applies with Native page APIs on too (that setting promises the clock is unchanged).
+const SIGN_IN = `
     // ----- Timezone on sign-in pages ---------------------------------------------------------
     // Login pages are deliberately denied the page debugger (an inspected form often never finishes
     // drawing), which also denies them the CDP timezone override every other page gets. Without it the
@@ -475,5 +445,20 @@ if (!ipcRenderer.sendSync('browser:native-page-apis')) webFrame.executeJavaScrip
       Date.prototype.toTimeString = native(Date.prototype.toTimeString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.hour + ':' + p.minute + ':' + p.second + ' ' + offStr(self) + ' (' + (p.timeZoneName || '') + ')'; });
     } catch (_) {}
 
-  })();
-`);
+    // The relabel above only renames the current instant; when this computer's own clock is wrong the page
+    // still reads the wrong time. Main measured the error against a trusted server time and passed it here,
+    // so the login page reads the real time (every other page gets this through CDP). Only "now" moves;
+    // instanceof, Date's statics and Date.parse/UTC stay intact. Mirrors clock.js clockShiftSource.
+    const SKEW = ${signinSkew};
+    if (SKEW) try {
+      const N = Date.now.bind(Date);
+      Date.now = () => N() + SKEW;
+      globalThis.Date = new Proxy(Date, { construct: (T, a) => a.length ? new T(...a) : new T(N() + SKEW) });
+    } catch (_) {}
+`;
+
+// Read on every navigation, including subframes, so changing the setting only needs a reload.
+// The isolated-world bridges above stay available in either mode.
+const pageAPIs = !ipcRenderer.sendSync('browser:native-page-apis');
+const signIn = Boolean(signinZone || signinSkew);
+if (pageAPIs || signIn) webFrame.executeJavaScript(`(() => {${MASKING}${pageAPIs ? PAGE_APIS : ''}${signIn ? SIGN_IN : ''}})();`);

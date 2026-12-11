@@ -73,14 +73,16 @@ const UA_OS_TOKEN = process.platform === 'darwin'
     ? 'Windows NT 10.0; Win64; x64'
     : 'X11; Linux x86_64';
 const CLEAN_USER_AGENT = `Mozilla/5.0 (${UA_OS_TOKEN}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_FULL_VERSION} Safari/537.36`;
-// Chromium's GREASE brand for this major version (embedder_support/user_agent_utils.cc), plus Google
-// Chrome. The debugger's user-agent override (pushPageUA) makes every page, its workers and its iframes
-// report this same list, so these headers, navigator.userAgentData and the workers all agree.
+// Chromium's GREASE brand for this major version (embedder_support/user_agent_utils.cc), plus Chromium
+// itself — deliberately NO "Google Chrome" brand, so the app presents as plain Chromium (what the engine
+// really is), like Jancy: nothing claimed that the engine can't back up. The debugger's user-agent
+// override (pushPageUA) makes every page, its workers and its iframes report this same list, so these
+// headers, navigator.userAgentData and the workers all agree.
 const GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
 const GREASE_BRAND = `Not${GREASE_CHARS[CHROME_MAJOR_VERSION % 11]}A${GREASE_CHARS[(Number(CHROME_MAJOR_VERSION) + 1) % 11]}Brand`;
 const GREASE_VERSION = ['8', '99', '24'][CHROME_MAJOR_VERSION % 3];
-const CH_BRANDS = [[GREASE_BRAND, GREASE_VERSION], ['Chromium', CHROME_MAJOR_VERSION], ['Google Chrome', CHROME_MAJOR_VERSION]];
-const CH_FULL_BRANDS = [[GREASE_BRAND, `${GREASE_VERSION}.0.0.0`], ['Chromium', CHROME_FULL_VERSION], ['Google Chrome', CHROME_FULL_VERSION]];
+const CH_BRANDS = [[GREASE_BRAND, GREASE_VERSION], ['Chromium', CHROME_MAJOR_VERSION]];
+const CH_FULL_BRANDS = [[GREASE_BRAND, `${GREASE_VERSION}.0.0.0`], ['Chromium', CHROME_FULL_VERSION]];
 const chHeader = (list) => list.map(([brand, version]) => `"${brand}";v="${version}"`).join(', ');
 const CH_UA_BRANDS = chHeader(CH_BRANDS);
 const CH_UA_FULL = chHeader(CH_FULL_BRANDS);
@@ -131,9 +133,11 @@ function stealthifySession(ses) {
   stealthedSessions.add(ses);
   // The header lists what navigator.languages reports: Chromium's locale first, then the OS languages.
   try { ses.setUserAgent(CLEAN_USER_AGENT, [...new Set([app.getLocale(), ...app.getPreferredSystemLanguages()])].join(',')); } catch {}
+  // A saved session keeps its logins for next time, including the ones held in a cookie with no expiry date.
+  if (ses.isPersistent()) ses.cookies.on('changed', (_event, cookie, _cause, removed) => { if (!removed && cookie.session) keepLoginsSoon(ses); });
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
-    // Sign-in documents are not given a Chrome client-hint override. Forcing those brands while the
-    // page debugger is detached makes the header disagree with the page, and dropping hints the site
+    // Sign-in requests keep the client hints Chromium sends itself. With no debugger override there
+    // Chromium already sends them, as plain Chromium, on every request; and dropping hints the site
     // already asked for is what leaves the login form spinning.
     const signingIn = signInURL(details.url);
     const headers = !signingIn && details.url.startsWith('https://')
@@ -1187,6 +1191,34 @@ function forgetSessions(partitions) {
   return Promise.all([...new Set(partitions)].filter(freshStartApplies).map((p) => wipeSession(session.fromPartition(p)).catch(() => {})));
 }
 
+// Kept logins. Chromium ends a cookie that has no expiry date when the app closes, even in a saved
+// session, and that is how many sites hold a login (Ticketmaster's SID). So in a saved session those
+// cookies are given a date once they have stopped changing, and the account is still signed in next
+// time. Fresh start is the opposite promise: then they are left to end with the app.
+const KEPT_COOKIE_SECONDS = 400 * 24 * 60 * 60; // Chromium's own cap on a cookie's life
+const loginSweeps = new WeakMap(); // session → the pass waiting to run
+
+function keepLoginsSoon(ses) {
+  clearTimeout(loginSweeps.get(ses));
+  loginSweeps.set(ses, setTimeout(() => { loginSweeps.delete(ses); keepLogins(ses).catch(() => {}); }, 2000));
+}
+
+// shortcut: a cookie the site changes in the few ms between the read and the write here gets its old value
+// back; waiting for 2 s of quiet first makes that rare. Keep copies aside instead if a login is ever lost to it.
+async function keepLogins(ses) {
+  if (!ses.isPersistent() || settings.freshStart === true) return;
+  const undated = (await ses.cookies.get({})).filter((cookie) => cookie.session);
+  for (const cookie of undated) {
+    await ses.cookies.set({
+      url: `${cookie.secure ? 'https' : 'http'}://${cookie.domain.replace(/^\./, '')}${cookie.path}`,
+      name: cookie.name, value: cookie.value, path: cookie.path, secure: cookie.secure, httpOnly: cookie.httpOnly, sameSite: cookie.sameSite,
+      ...(cookie.hostOnly ? {} : { domain: cookie.domain }), // a cookie for one host stays for that host only
+      expirationDate: Date.now() / 1000 + KEPT_COOKIE_SECONDS,
+    }).catch(() => {}); // one Chromium won't take back stays as the site set it
+  }
+  if (undated.length) await ses.cookies.flushStore(); // on disk now, so a crash right after signing in keeps the login
+}
+
 // ---------- Tabs ----------
 
 function createTab({ url = config.startURL, opener = null, after = null, select = true, profileId = null, fixedPartition = null, popup = null } = {}) {
@@ -1788,7 +1820,11 @@ function createView(tab) {
   contents.on('did-stop-loading', () => { if (current()) maybeAutoOTP(tab); });
   contents.on('will-redirect', (_event, url, isInPlace, isMainFrame) => {
     if (!current() || !isMainFrame || isInPlace) return;
+    const leaving = pageOnSignIn(contents);
     if (holdSignIn(contents, url)) releasePageDebugger(contents);
+    // A sign-in that redirects back to the site: that page would start with no debugger, and so on this
+    // computer's clock, so its clock goes back on before it loads.
+    else if (leaving) reapplyPageClock(tab);
   });
   contents.on('did-start-loading', () => {
     if (!current()) return;
@@ -1975,21 +2011,20 @@ function fallbackZone(tab) {
     || null;
 }
 
-// Pages currently showing a sign-in document. Checked before any debugger command so a clock lookup
-// that finishes late cannot reattach while the form is open.
-const signInTargets = new WeakSet();
+// Whether each page's document is a sign-in one, by where its latest main-frame navigation is heading.
+// getURL() still names the old page while the next one loads, so going by it kept the debugger (and with
+// it the proxy's clock) off the page a sign-in leads to. Checked before any debugger command so a clock
+// lookup that finishes late cannot reattach while the form is open.
+const signInPages = new WeakMap();
 
 function holdSignIn(contents, url) {
   const hold = signInURL(url);
-  if (contents && !contents.isDestroyed()) {
-    if (hold) signInTargets.add(contents);
-    else if (url && url !== 'about:blank') signInTargets.delete(contents);
-  }
+  if (contents && !contents.isDestroyed() && (hold || (url && url !== 'about:blank'))) signInPages.set(contents, hold);
   return hold;
 }
 
 function pageOnSignIn(contents) {
-  return !!contents && (signInTargets.has(contents) || signInURL(contents.getURL?.()));
+  return !!contents && (signInPages.get(contents) ?? signInURL(contents.getURL?.()));
 }
 
 /** Drops the page debugger so a sign-in document is not inspected. DevTools the user opened stays. */
@@ -2011,8 +2046,8 @@ function attachPageDebugger(contents) {
 
 // ---------- Client hints ----------
 //
-// Electron's pages call themselves Chromium. The debugger's user-agent override tells each page it is
-// Google Chrome, with Chromium's own platform version, architecture and bitness (read once from a hidden
+// Electron's pages call themselves Chromium. The debugger's user-agent override keeps each page plain
+// Chromium (no "Electron"), with Chromium's own platform version, architecture and bitness (read once from a hidden
 // page, so they are exactly what this build would say). The override reaches the page's workers by
 // itself; cross-origin iframes are separate debugger targets, so each is attached as it appears and given
 // the same user agent and the tab's clock without pausing their startup.
@@ -2050,7 +2085,7 @@ const AUTO_ATTACH = {
 };
 const uaOverride = () => ({ userAgent: CLEAN_USER_AGENT, userAgentMetadata: uaMetadata });
 
-/** Makes a page (and, through auto-attach, its iframes) identify as Google Chrome. Sent before the first navigation; nothing until the metadata is known. */
+/** Makes a page (and, through auto-attach, its iframes) identify as plain Chromium. Sent before the first navigation; nothing until the metadata is known. */
 function pushPageUA(contents) {
   if (!uaMetadata || !contents || contents.isDestroyed() || pageOnSignIn(contents) || !attachPageDebugger(contents)) return;
   contents.debugger.sendCommand('Emulation.setUserAgentOverride', uaOverride()).catch(() => {});
@@ -2142,12 +2177,14 @@ async function preparePageClock(tab) {
     }
   }
   tab.timezone = assigned || lookedUp;
+  const zone = settings.matchProxyTimezone && proxy ? (assigned || lookedUp || fallbackZone(tab)) : null;
   if (pageOnSignIn(contents)) {
+    // No debugger on a sign-in page: its preload applies this zone in the page instead (browser:signin-identity).
+    tab.pageZone = zone;
     releasePageDebugger(contents);
     sendState();
     return;
   }
-  const zone = settings.matchProxyTimezone && proxy ? (assigned || lookedUp || fallbackZone(tab)) : null;
   if (!zone) {
     // Nothing to follow: leave the computer's clock, and don't attach a debugger just to say so.
     tab.pageZone = null;
@@ -2169,8 +2206,14 @@ async function preparePageClock(tab) {
 function reapplyPageClock(tab) {
   const contents = tab.view?.webContents;
   if (!contents || contents.isDestroyed() || contents.isDevToolsOpened?.()) return;
+  // A sign-in page has no debugger: its preload applies tab.pageZone itself (browser:signin-identity), so
+  // the zone is kept. Treating that as a rejected override is what left the tab, and every page after the
+  // sign-in, on this computer's clock.
+  if (pageOnSignIn(contents)) return;
   const zone = settings.matchProxyTimezone ? (tab.pageZone || '') : '';
   if (!zone && !contents.debugger.isAttached()) return;
+  // Coming back from a sign-in page (or DevTools) the debugger is new: its identity and iframe overrides went with the old one.
+  if (!contents.debugger.isAttached()) pushPageUA(contents);
   pushPageClockShift(contents, !!zone);
   pushPageZone(contents, zone).then((ok) => {
     if (!ok && zone && tabs.includes(tab) && tab.view?.webContents === contents) {
@@ -2218,18 +2261,16 @@ function loadWhenReady(tab, ready, url) {
   tab.gate = gate;
   return Promise.resolve(ready).then(async () => {
     if (tab.gate !== gate) return;
-    // The page's first script must already see Google Chrome and the proxy's timezone, not this
+    // The page's first script must already see the Chromium identity and the proxy's timezone, not this
     // computer's. But a failure here (e.g. the view was swapped mid-lookup) must never strand the gate:
     // the page not loading at all, with refresh dead too, is far worse than a tab on the computer's clock.
     try { await uaMetadataReady; } catch {}
     if (tab.gate !== gate) return;
     const contents = tab.view?.webContents;
     if (holdSignIn(contents, gate.url)) releasePageDebugger(contents);
-    else {
-      try { pushPageUA(contents); } catch {}
-      if (tab.gate !== gate) return;
-      try { await preparePageClock(tab); } catch {}
-    }
+    else try { pushPageUA(contents); } catch {}
+    // A sign-in page too: it gets no debugger, but its preload needs the proxy's zone before it loads.
+    try { await preparePageClock(tab); } catch {}
     if (tab.gate !== gate) return;
     tab.gate = null;
     loadInTab(tab, gate.url);
@@ -5001,6 +5042,8 @@ function saveSettings(input) {
   }
   writeData('settings.json', settings);
   if (typeof input?.matchProxyTimezone === 'boolean') clockSettingChanged();
+  // Fresh start switched off: the accounts that are open now are kept too, not only the ones signed in later.
+  if (input?.freshStart === false) for (const ses of new Set(tabs.map((t) => t.view?.webContents.session).filter(Boolean))) keepLoginsSoon(ses);
   if (typeof input?.throttleBackground === 'boolean') updateTabThrottling();
   if (typeof input?.autoOpenOrders === 'boolean' || typeof input?.ordersPage === 'boolean') {
     if ((settings.ordersPage || settings.autoOpenOrders) && mode === 'browser') startLiveOrders();
@@ -5096,18 +5139,16 @@ function startAutoUpdater() {
   });
 
   // A sign-in page gets no CDP overrides (its debugger is detached so the form isn't inspected), so the
-  // preload reapplies the proxy's timezone in JS instead — only here, only on a real sign-in page. That
-  // closes the biggest login tell: a clock that doesn't match the proxy IP. Every other page uses the
-  // clean CDP override and gets '' here (no JS patch).
-  // ua is held at null: making the sign-in brands Google Chrome (to stop the Chrome→Chromium flip) also
-  // forces client-hint headers the old code avoided, which can spin a login form — enable only after a
-  // real sign-in is tested (the preload already carries the matching userAgentData patch).
+  // preload applies the tab's zone and this computer's clock error in the page instead — only here, only
+  // on a real sign-in page. That closes the biggest login tell: a clock that doesn't match the proxy IP.
+  // Every other page uses the clean CDP override and gets '' here (no JS patch). Identity needs nothing:
+  // the app presents as plain Chromium, which is what a page with no override already reports.
   ipcMain.on('browser:signin-identity', (event) => {
-    const signin = pageOnSignIn(event.sender);
-    const tab = signin ? tabs.find((t) => t.view?.webContents === event.sender) : null;
+    const tab = pageOnSignIn(event.sender) ? tabs.find((t) => t.view?.webContents === event.sender) : null;
+    const zone = (tab && settings.matchProxyTimezone && tab.pageZone) || '';
     event.returnValue = {
-      zone: (tab && tab.proxy && settings.matchProxyTimezone && validZone(tab.timezone)) || '',
-      ua: null,
+      zone,
+      skew: (zone && clockSkewMs) || 0, // 0 = no measured error: leave the computer's clock
     };
   });
 
