@@ -1,14 +1,14 @@
 'use strict';
 
-// Unless native-page compatibility is enabled, patches the page's main world before page scripts run.
-// Each frame of each WebContentsView loads
+// Unless native-page compatibility is enabled, patches the page's main world before page scripts run;
+// with it enabled, only fills in window.chrome (see fillChrome). Each frame of each WebContentsView loads
 // this preload (webPreferences.nodeIntegrationInSubFrames = true in main.js), so iframes get the same
 // stealth as the top document — bot.sannysoft's HEADCHR_IFRAME check reads window.chrome on iframes.
 //
-// Sandbox-friendly: only `webFrame` is used, which is available in a sandboxed preload with context
-// isolation. If a define throws, the rest still runs.
+// Sandbox-friendly: only `webFrame` and `contextBridge` are used, which are available in a sandboxed
+// preload with context isolation. If a define throws, the rest still runs.
 
-const { webFrame, ipcRenderer } = require('electron');
+const { webFrame, ipcRenderer, contextBridge } = require('electron');
 
 // Recorder bridge. When main injects the recorder script via webContents.executeJavaScript, it
 // posts { __fleetRecord: true, ... } events to the page's window. postMessage crosses the context-
@@ -77,91 +77,34 @@ const seedRaw = seedArg ? seedArg.slice('--fleet-seed='.length) : '1';
 // seed can't turn this inline interpolation into webFrame.executeJavaScript string injection.
 const seedHex = /^[0-9a-f]{1,16}$/i.test(seedRaw) ? seedRaw : '1';
 
-// On a sign-in page the CDP overrides are absent (debugger detached), so main hands us the tab's
-// timezone and this computer's clock error to apply in the page (SIGN_IN below). Both empty on every
-// other page, where the clean CDP overrides already apply. The zone is validated to an IANA id and the
-// error to a bounded integer so neither can break out of the injected script.
-let signinZone = '';
-let signinSkew = 0;
-try {
-  const id = ipcRenderer.sendSync('browser:signin-identity');
-  if (id && typeof id === 'object') {
-    if (typeof id.zone === 'string' && /^[A-Za-z0-9+_/-]{1,64}$/.test(id.zone)) signinZone = id.zone;
-    // ms the computer's clock is wrong by; bounded to ~10 years so a bad value can't corrupt the inlined literal.
-    if (typeof id.skew === 'number' && isFinite(id.skew) && Math.abs(id.skew) < 3.2e11) signinSkew = Math.trunc(id.skew);
-  }
-} catch (_) {}
-
-// The injected script comes in three parts, put together at the end of this file, so a page gets only
-// the parts it needs. MASKING is what lets a replaced function still read as native; both others use it.
-const MASKING = `
-    // ----- Native-looking toString plumbing -----------------------------------------------------
-    // Chrome's getters stringify as "function get <name>() { [native code] }". A naive patch leaves
-    // our fake getters as "() => false", which fp-collect prints under navigatorPrototype and uses as
-    // a tell. Proxying Function.prototype.toString lets our fakes return the native string instead.
-    const nativeLabels = new WeakMap();
-    // Native functions also carry their name ("get language", "getParameter"); an empty name is a tell.
-    const asNative = (fn, label) => {
-      nativeLabels.set(fn, label);
-      try { Object.defineProperty(fn, 'name', { value: label.slice('function '.length, label.indexOf('(')) }); } catch (_) {}
-      return fn;
-    };
-    // A page can fetch a pristine Function.prototype.toString from a blank iframe and apply it to our
-    // fakes, so every same-origin realm gets the same masking proxy (built from that realm's own
-    // toString, so it still passes instanceof checks there).
-    // When a wrapped native throws (toString on a non-function, fillRect on a plain object), the stack
-    // would show our apply trap ("at Object.apply (<anonymous>:…)") under the native frame: a tell.
-    const applyNative = (target, thisArg, args) => {
-      try {
-        return Reflect.apply(target, thisArg, args);
-      } catch (error) {
-        try { error.stack = String(error.stack).split('\\n').filter((line) => !/^\\s+at (Object\\.apply|Proxy\\.\\w+|applyNative) \\(<anonymous>/.test(line)).join('\\n'); } catch (_) {}
-        throw error;
-      }
-    };
-    // Wraps a native in a Proxy, so name, length and prototype stay the native's and a wrong \`this\`
-    // still throws the native's "Illegal invocation" (the handler must call the original).
-    const native = (original, handler) => {
-      const proxy = new Proxy(original, { apply: handler });
-      nativeLabels.set(proxy, 'function ' + original.name + '() { [native code] }');
-      return proxy;
-    };
-    const maskedRealms = new WeakSet();
-    const maskRealm = (win) => {
-      if (!win || maskedRealms.has(win)) return;
-      maskedRealms.add(win);
-      const original = win.Function.prototype.toString;
-      const proxy = new win.Proxy(original, {
-        apply(target, thisArg, args) {
-          if (thisArg && nativeLabels.has(thisArg)) return nativeLabels.get(thisArg);
-          return applyNative(target, thisArg, args);
-        },
-      });
-      nativeLabels.set(proxy, 'function toString() { [native code] }');
-      win.Function.prototype.toString = proxy;
-    };
-    try { maskRealm(window); } catch (_) {}
-`;
-
-// PAGE_APIS: the window.chrome, canvas, window-size and audio changes. Settings → Native page APIs turns these off.
+// PAGE_APIS: the window.chrome, window-size, payment and audio changes. They use the helpers of the masking text
+// that main hands over (see the last lines). Only with Settings → Native page APIs turned off (it is on by default).
 const PAGE_APIS = `
     const SEED = parseInt('${seedHex}', 16) || 1;
     // ----- window.chrome.* ---------------------------------------------------------------------
-    // Stock Chrome on a regular page exposes chrome.app, chrome.csi, chrome.loadTimes and chrome.runtime
-    // (chrome.webstore went in Chrome 76). The methods are callable but mostly inert without an extension context.
+    // Chrome on a regular page has chrome.loadTimes, chrome.csi and chrome.app, in that order, the two
+    // functions unnamed, and no chrome.runtime (that went with Chrome's built-in extension). Checked
+    // against Jancy's Chrome-patched engine 2026-12-12.
     try {
       if (!window.chrome) window.chrome = {};
       const chrome = window.chrome;
-      if (!chrome.runtime) chrome.runtime = {};
-      const runtime = chrome.runtime;
-      if (!runtime.OnInstalledReason) runtime.OnInstalledReason = { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update', SHARED_MODULE_UPDATE: 'shared_module_update' };
-      if (!runtime.PlatformOs) runtime.PlatformOs = { MAC: 'mac', WIN: 'win', LINUX: 'linux', ANDROID: 'android', CROS: 'cros', OPENBSD: 'openbsd' };
-      if (!runtime.PlatformArch) runtime.PlatformArch = { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' };
-      if (!runtime.RequestUpdateCheckStatus) runtime.RequestUpdateCheckStatus = { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' };
-      if (typeof runtime.connect !== 'function') runtime.connect = asNative(function connect() {}, 'function connect() { [native code] }');
-      if (typeof runtime.sendMessage !== 'function') runtime.sendMessage = asNative(function sendMessage() {}, 'function sendMessage() { [native code] }');
-      if (!('id' in runtime)) runtime.id = undefined;
-
+      if (typeof chrome.loadTimes !== 'function') {
+        const start = Date.now() / 1000;
+        chrome.loadTimes = asNative(function () {
+          return {
+            requestTime: start, startLoadTime: start, commitLoadTime: start,
+            finishDocumentLoadTime: start, finishLoadTime: start, firstPaintTime: start,
+            firstPaintAfterLoadTime: 0, navigationType: 'Other',
+            wasFetchedViaSpdy: false, wasNpnNegotiated: true, npnNegotiatedProtocol: 'h2',
+            wasAlternateProtocolAvailable: false, connectionInfo: 'h2',
+          };
+        }, 'function () { [native code] }');
+      }
+      if (typeof chrome.csi !== 'function') {
+        chrome.csi = asNative(function () {
+          return { startE: Date.now(), onloadT: Date.now(), pageT: performance.now(), tran: 15 };
+        }, 'function () { [native code] }');
+      }
       if (!chrome.app) {
         chrome.app = {
           isInstalled: false,
@@ -172,23 +115,6 @@ const PAGE_APIS = `
           installState: asNative(function installState(cb) { if (typeof cb === 'function') cb('not_installed'); }, 'function installState() { [native code] }'),
           runningState: asNative(function runningState() { return 'cannot_run'; }, 'function runningState() { [native code] }'),
         };
-      }
-      if (typeof chrome.loadTimes !== 'function') {
-        const start = Date.now() / 1000;
-        chrome.loadTimes = asNative(function loadTimes() {
-          return {
-            requestTime: start, startLoadTime: start, commitLoadTime: start,
-            finishDocumentLoadTime: start, finishLoadTime: start, firstPaintTime: start,
-            firstPaintAfterLoadTime: 0, navigationType: 'Other',
-            wasFetchedViaSpdy: false, wasNpnNegotiated: true, npnNegotiatedProtocol: 'h2',
-            wasAlternateProtocolAvailable: false, connectionInfo: 'h2',
-          };
-        }, 'function loadTimes() { [native code] }');
-      }
-      if (typeof chrome.csi !== 'function') {
-        chrome.csi = asNative(function csi() {
-          return { startE: Date.now(), onloadT: Date.now(), pageT: performance.now(), tran: 15 };
-        }, 'function csi() { [native code] }');
       }
     } catch (_) {}
 
@@ -235,115 +161,6 @@ const PAGE_APIS = `
       }
     } catch (_) {}
 
-    // ----- Deterministic RNG seeded from this session -----------------------------------------
-    // Park–Miller LCG: tiny, deterministic, enough for low-bit noise. The same partition seed
-    // produces the same sequence, so every tab under one profile hashes identically on reload.
-    let rngState = SEED >>> 0 || 1;
-    const nextRng = () => {
-      rngState = (Math.imul(rngState, 16807) + 1) >>> 0;
-      return rngState;
-    };
-
-    // ----- Canvas fingerprint noise ----------------------------------------------------------
-    // Fingerprinters draw text/shapes and hash either toDataURL() or getImageData(). Two layers of
-    // defense: (1) after each fillText/fillRect/strokeText, stamp an invisible 1×1 pixel at a
-    // seed-chosen position with a seed-derived color — this changes the real pixel buffer so even
-    // tests that read raw pixels or hash pre-encode content see a different canvas per profile.
-    // (2) toDataURL/toBlob also route through a scratch canvas with LSB flips as a backstop.
-    try {
-      // Capture the native fillRect BEFORE wrapping it — otherwise stampSeed's own ctx.fillRect
-      // resolves to the wrapper, which calls stampSeed again, which calls fillRect again, …
-      // until Chrome throws stack-overflow on every canvas draw.
-      const nativeFillRect = CanvasRenderingContext2D.prototype.fillRect;
-      const stampSeed = (ctx) => {
-        try {
-          const canvas = ctx && ctx.canvas;
-          if (!canvas || !canvas.width || !canvas.height) return;
-          const savedFill = ctx.fillStyle;
-          const savedAlpha = ctx.globalAlpha;
-          const x = SEED % canvas.width;
-          const y = (SEED >>> 8) % canvas.height;
-          const r = SEED & 255;
-          const g = (SEED >>> 8) & 255;
-          const b = (SEED >>> 16) & 255;
-          ctx.globalAlpha = 1;
-          ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')';
-          nativeFillRect.call(ctx, x, y, 1, 1);
-          ctx.fillStyle = savedFill;
-          ctx.globalAlpha = savedAlpha;
-        } catch (_) {}
-      };
-      const wrap = (proto, name) => {
-        if (!proto || typeof proto[name] !== 'function') return;
-        proto[name] = native(proto[name], (target, thisArg, args) => {
-          const result = applyNative(target, thisArg, args);
-          stampSeed(thisArg);
-          return result;
-        });
-      };
-      wrap(CanvasRenderingContext2D.prototype, 'fillText');
-      wrap(CanvasRenderingContext2D.prototype, 'strokeText');
-      wrap(CanvasRenderingContext2D.prototype, 'fillRect');
-    } catch (_) {}
-
-    // Backstop LSB-flip path for toDataURL / toBlob.
-    const noiseCanvasPixels = (sourceCanvas) => {
-      const w = sourceCanvas.width, h = sourceCanvas.height;
-      if (w === 0 || h === 0) return sourceCanvas;
-      const temp = document.createElement('canvas');
-      temp.width = w; temp.height = h;
-      const tempCtx = temp.getContext('2d');
-      if (!tempCtx) return sourceCanvas;
-      tempCtx.drawImage(sourceCanvas, 0, 0);
-      let image;
-      try { image = tempCtx.getImageData(0, 0, w, h); } catch (_) { return sourceCanvas; }
-      const data = image.data;
-      const pixelCount = (data.length / 4) | 0;
-      // Reset per-call so the sequence is stable across repeated toDataURL calls.
-      rngState = SEED >>> 0 || 1;
-      const flips = Math.min(pixelCount, 32);
-      for (let i = 0; i < flips; i++) {
-        const idx = (nextRng() % pixelCount) * 4;
-        data[idx]     = data[idx]     ^ 1;
-        data[idx + 1] = data[idx + 1] ^ 1;
-        data[idx + 2] = data[idx + 2] ^ 1;
-      }
-      tempCtx.putImageData(image, 0, 0);
-      return temp;
-    };
-    try {
-      // A wrong \`this\` must still throw the native's error, so only a real canvas is swapped for its noised copy.
-      const noised = (target, thisArg, args) => {
-        let source = thisArg;
-        if (thisArg instanceof HTMLCanvasElement) { try { source = noiseCanvasPixels(thisArg); } catch (_) {} }
-        return applyNative(target, source, args);
-      };
-      HTMLCanvasElement.prototype.toDataURL = native(HTMLCanvasElement.prototype.toDataURL, noised);
-      HTMLCanvasElement.prototype.toBlob = native(HTMLCanvasElement.prototype.toBlob, noised);
-
-      // getImageData is a less common fingerprint vector but Fp-collect reads it. Only noise when a
-      // caller asks for the whole canvas (fingerprint signature) — leaves per-pixel readback paths
-      // used by real apps (image editors, cropping) untouched.
-      CanvasRenderingContext2D.prototype.getImageData = native(CanvasRenderingContext2D.prototype.getImageData, (target, ctx, args) => {
-        const result = applyNative(target, ctx, args);
-        const [sx, sy, sw, sh] = args;
-        try {
-          if (ctx.canvas && sx === 0 && sy === 0 && sw === ctx.canvas.width && sh === ctx.canvas.height) {
-            rngState = SEED >>> 0 || 1;
-            const pixelCount = (result.data.length / 4) | 0;
-            const flips = Math.min(pixelCount, 32);
-            for (let i = 0; i < flips; i++) {
-              const idx = (nextRng() % pixelCount) * 4;
-              result.data[idx]     = result.data[idx]     ^ 1;
-              result.data[idx + 1] = result.data[idx + 1] ^ 1;
-              result.data[idx + 2] = result.data[idx + 2] ^ 1;
-            }
-          }
-        } catch (_) {}
-        return result;
-      });
-    } catch (_) {}
-
     // ----- Window dimensions ------------------------------------------------------------------
     // TabSolo puts a sidebar beside the tab view, so a page sees window.innerWidth = 1080 and
     // window.outerWidth = 1400. Stock Chrome has outer ≈ inner (the window chrome has no horizontal
@@ -360,6 +177,18 @@ const PAGE_APIS = `
       };
       outerGetter('outerWidth', () => window.innerWidth);
       outerGetter('outerHeight', () => window.innerHeight + 86);
+    } catch (_) {}
+
+    // ----- PaymentRequest ----------------------------------------------------------------------
+    // Electron has no payment service, so asking fails with UnknownError. Chrome with no payment app
+    // answers false, and so does Jancy's engine. A window-only API: no worker can say otherwise.
+    try {
+      for (const name of ['canMakePayment', 'hasEnrolledInstrument']) {
+        const proto = PaymentRequest.prototype;
+        if (typeof proto[name] !== 'function') continue;
+        proto[name] = native(proto[name], (target, thisArg, args) =>
+          applyNative(target, thisArg, args).catch((error) => { if (error && error.name === 'UnknownError') return false; throw error; }));
+      }
     } catch (_) {}
 
     // ----- AudioContext fingerprint noise ----------------------------------------------------
@@ -398,67 +227,55 @@ const PAGE_APIS = `
     } catch (_) {}
 `;
 
-// SIGN_IN: the proxy's clock on a sign-in page. It is the clock setting, not a page API change, so it
-// applies with Native page APIs on too (that setting promises the clock is unchanged).
-const SIGN_IN = `
-    // ----- Timezone on sign-in pages ---------------------------------------------------------
-    // Login pages are deliberately denied the page debugger (an inspected form often never finishes
-    // drawing), which also denies them the CDP timezone override every other page gets. Without it the
-    // page reads THIS computer's clock, so a US proxy with a non-US clock is a textbook bot signal —
-    // captcha, "suspicious activity". Main passes the proxy's zone here only for sign-in pages. Intl,
-    // the toLocale* methods, getTimezoneOffset and the Date string methods are all moved to that zone
-    // together so they can't contradict each other. Mirrors clock.js tzOffsetMinutes (unit-tested there).
-    const TZ = '${signinZone}';
-    if (TZ) try {
-      const OrigDTF = Intl.DateTimeFormat;
-      const partsIn = (date, opts) => new OrigDTF('en-US', Object.assign({ timeZone: TZ }, opts)).formatToParts(date);
-      const offsetMinutes = (date) => {
-        try {
-          const n = (partsIn(date, { timeZoneName: 'longOffset' }).find((p) => p.type === 'timeZoneName') || {}).value || 'GMT';
-          const m = n.match(/GMT([+-])(\\d{1,2})(?::(\\d{2}))?/);
-          if (!m) return 0;
-          const ahead = (m[1] === '-' ? -1 : 1) * (parseInt(m[2], 10) * 60 + (m[3] ? parseInt(m[3], 10) : 0));
-          return -ahead || 0;
-        } catch (_) { return 0; }
-      };
-      const withTZ = (args) => { const o = args[1] ? Object.assign({}, args[1]) : {}; if (!o.timeZone) o.timeZone = TZ; return [args[0], o]; };
-      Intl.DateTimeFormat = new Proxy(OrigDTF, {
-        construct: (t, a) => Reflect.construct(t, withTZ(a)),
-        apply: (t, self, a) => t.apply(self, withTZ(a)),
-      });
-      for (const nm of ['toLocaleString', 'toLocaleTimeString', 'toLocaleDateString']) {
-        if (typeof Date.prototype[nm] === 'function') {
-          Date.prototype[nm] = native(Date.prototype[nm], (target, self, a) => applyNative(target, self, withTZ(a)));
-        }
-      }
-      Date.prototype.getTimezoneOffset = native(Date.prototype.getTimezoneOffset, (target, self) => offsetMinutes(self));
-      const offStr = (date) => { const o = offsetMinutes(date), a = Math.abs(o), s = o <= 0 ? '+' : '-'; return 'GMT' + s + String((a / 60) | 0).padStart(2, '0') + String(a % 60).padStart(2, '0'); };
-      const field = (date) => {
-        const p = {};
-        for (const part of partsIn(date, { weekday: 'short', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZoneName: 'long' })) p[part.type] = part.value;
-        if (p.hour === '24') p.hour = '00';
-        return p;
-      };
-      const invalid = (self) => !(self instanceof Date) || isNaN(self.getTime());
-      Date.prototype.toString = native(Date.prototype.toString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year + ' ' + p.hour + ':' + p.minute + ':' + p.second + ' ' + offStr(self) + ' (' + (p.timeZoneName || '') + ')'; });
-      Date.prototype.toDateString = native(Date.prototype.toDateString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year; });
-      Date.prototype.toTimeString = native(Date.prototype.toTimeString, (target, self) => { if (invalid(self)) return applyNative(target, self, []); const p = field(self); return p.hour + ':' + p.minute + ':' + p.second + ' ' + offStr(self) + ' (' + (p.timeZoneName || '') + ')'; });
-    } catch (_) {}
-
-    // The relabel above only renames the current instant; when this computer's own clock is wrong the page
-    // still reads the wrong time. Main measured the error against a trusted server time and passed it here,
-    // so the login page reads the real time (every other page gets this through CDP). Only "now" moves;
-    // instanceof, Date's statics and Date.parse/UTC stay intact. Mirrors clock.js clockShiftSource.
-    const SKEW = ${signinSkew};
-    if (SKEW) try {
-      const N = Date.now.bind(Date);
-      Date.now = () => N() + SKEW;
-      globalThis.Date = new Proxy(Date, { construct: (T, a) => a.length ? new T(...a) : new T(N() + SKEW) });
-    } catch (_) {}
-`;
-
 // Read on every navigation, including subframes, so changing the setting only needs a reload.
 // The isolated-world bridges above stay available in either mode.
-const pageAPIs = !ipcRenderer.sendSync('browser:native-page-apis');
-const signIn = Boolean(signinZone || signinSkew);
-if (pageAPIs || signIn) webFrame.executeJavaScript(`(() => {${MASKING}${pageAPIs ? PAGE_APIS : ''}${signIn ? SIGN_IN : ''}})();`);
+// The masking and canvas text come from main (noise-script.js), which gives a worker the same; this
+// sandboxed preload cannot load another file itself. Nothing comes back while Native page APIs is on.
+// With Native page APIs on, nothing of the page is replaced; window.chrome is only filled in. Electron leaves it
+// an empty object, Chrome has loadTimes, csi and app, and Ticketmaster's bot check reads chrome.csi and
+// chrome.app on sign-in (traced 2026-12-13). The functions go through the page bridge, so the engine makes
+// them: they read `function () { [native code] }` and carry the same properties as Chrome's, with
+// Function.prototype.toString untouched. Their answers follow the page's own timing as Chrome's do (measured
+// in Chrome 158).
+// shortcut: Chrome's four chrome.app functions show their names in that text, these show none; naming them needs an engine patch.
+function fillChrome() {
+  const navigation = () => performance.getEntriesByType('navigation')[0] || {};
+  const seconds = (ms) => (ms ? (performance.timeOrigin + ms) / 1000 : 0); // 0: has not happened yet
+  contextBridge.executeInMainWorld({
+    func: (loadTimes, csi, getDetails, getIsInstalled, installState, runningState) => {
+      const chrome = window.chrome || (window.chrome = {});
+      if (chrome.loadTimes) return;
+      chrome.loadTimes = loadTimes;
+      chrome.csi = csi;
+      chrome.app = {
+        isInstalled: false, getDetails, getIsInstalled, installState, runningState,
+        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+      };
+    },
+    args: [
+      () => {
+        const nav = navigation();
+        const start = performance.timeOrigin / 1000;
+        const h2 = /^h[23]/.test(nav.nextHopProtocol);
+        return {
+          requestTime: start, startLoadTime: start, commitLoadTime: seconds(nav.responseStart),
+          finishDocumentLoadTime: seconds(nav.domContentLoadedEventStart), finishLoadTime: seconds(nav.loadEventStart),
+          firstPaintTime: seconds(performance.getEntriesByName('first-paint')[0]?.startTime), firstPaintAfterLoadTime: 0,
+          navigationType: { reload: 'Reload', back_forward: 'BackForward' }[nav.type] || 'Other',
+          wasFetchedViaSpdy: h2, wasNpnNegotiated: h2, npnNegotiatedProtocol: h2 ? nav.nextHopProtocol : 'unknown',
+          wasAlternateProtocolAvailable: false, connectionInfo: nav.nextHopProtocol || 'unknown',
+        };
+      },
+      () => ({ startE: Math.round(performance.timeOrigin), onloadT: Math.round(seconds(navigation().domContentLoadedEventStart) * 1000), pageT: performance.now(), tran: 15 }),
+      () => null,
+      () => false,
+      (answer) => { if (typeof answer === 'function') setTimeout(() => answer('not_installed')); },
+      () => 'cannot_run',
+    ],
+  });
+}
+
+const shared = ipcRenderer.sendSync('browser:page-script');
+if (shared) webFrame.executeJavaScript(`(() => {${shared.masking}${PAGE_APIS}${shared.canvas}})();`);
+else fillChrome();

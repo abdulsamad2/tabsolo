@@ -3,7 +3,7 @@
 // Profile session check, run by test/run-electron-tests.js in two phases against the same data folder:
 // phase 1 checks cookie isolation between profiles, phase 2 checks that a profile's cookies survive a restart.
 
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, dialog } = require('electron');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -12,6 +12,9 @@ const os = require('node:os');
 const path = require('node:path');
 
 const phase = process.env.PROFILE_SESSIONS_PHASE ?? '1';
+// Phase 1 saves its open tabs half a second after its last change, about when it quits. When that save
+// wins, the restart asks "Restore 3 tabs?" and waits for a person. Answer "Start fresh": three new tabs.
+dialog.showMessageBox = async () => ({ response: 1 });
 const userData = process.env.PROFILE_SESSIONS_DATA ?? fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-profiles-'));
 app.setPath('userData', userData);
 

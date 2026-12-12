@@ -24,7 +24,9 @@ server.listen(0, '127.0.0.1', () => {
   fs.writeFileSync(path.join(userData, 'config.json'), JSON.stringify({
     startURL: `http://127.0.0.1:${server.address().port}/`, tabCount: 2, isolation: 'shared', proxySource: 'none',
   }));
-  fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ freshStart: FRESH }));
+  // Native page APIs: the fresh-start case also stands for an install from before it became the default
+  // (its saved "off" is switched on once), the other case for an "off" chosen since then (it stays off).
+  fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ freshStart: FRESH, nativePageAPIs: false, ...(FRESH ? {} : { nativeByDefault: true }) }));
   process.env.SEATSCOUTS_COMPANY_ID = '';
   process.env.SEATSCOUTS_API_TOKEN = '';
   require('../src/main.js');
@@ -43,6 +45,7 @@ app.whenReady().then(async () => {
     await waitFor(() => !win.webContents.isLoading() && win.webContents.getURL(), 'launcher');
     await sleep(200);
     const ui = (code) => win.webContents.executeJavaScript(code);
+    assert.equal(await ui(`window.fleet.getUpdateInfo().then((info) => info.settings.nativePageAPIs)`), FRESH, 'an old saved "off" is switched on once; a later one stays');
     await ui(`document.querySelector('#launch-form button[type=submit]').click()`);
     const shared = session.fromPartition('persist:shared');
     const loggedIn = async () => (await shared.cookies.get({ name: 'login' })).length > 0;

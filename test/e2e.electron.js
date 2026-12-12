@@ -4,7 +4,7 @@
 // Launches TabSolo against a local authenticating proxy, drives the real UI, and checks per-tab
 // sessions, Burn IP (new IP + fresh cookies), regions, Switch To Proxy, colors, notes, timers, quick fill and profiles.
 
-const { app, BrowserWindow, webContents, dialog, session, clipboard, Notification } = require('electron');
+const { app, BrowserWindow, webContents, dialog, session, clipboard, Notification, components } = require('electron');
 
 // Notifications the app raises are recorded, not shown: a test run must not put made-up alerts on
 // the desktop, where a click on one would steer the app mid-test.
@@ -133,11 +133,20 @@ const SEAT_FACETS = `{ "facets" : [
     { "offerId" : "o1", "inventoryType" : "resale", "listPrice" : 166, "totalPrice" : 190.5 },
     { "offerId" : "o2", "inventoryType" : "resale", "listPrice" : 222.00 },
     { "offerId" : "o3", "inventoryType" : "primary", "listPrice" : 450.00 } ] } }`;
+/** Every request the seat map's site received, with its header names in the order they arrived. */
+const seatRequests = [];
+const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
 function seatMapServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-e2e-cert-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=e2e.ticketmaster.com',
     '-keyout', path.join(dir, 'key.pem'), '-out', path.join(dir, 'cert.pem')], { stdio: 'ignore' });
   return https.createServer({ key: fs.readFileSync(path.join(dir, 'key.pem')), cert: fs.readFileSync(path.join(dir, 'cert.pem')) }, (req, res) => {
+    seatRequests.push({ path: req.url, headers: req.headers, order: req.rawHeaders.filter((_, i) => i % 2 === 0).map((name) => name.toLowerCase()).filter((name) => name !== 'host' && name !== 'connection').join(' ') });
+    if (req.url.endsWith('.png') || req.url === '/favicon.ico') return res.writeHead(200, { 'content-type': 'image/png' }).end(PIXEL);
+    if (req.url === '/order/moved') return res.writeHead(302, { location: '/order/arrived' }).end();
+    if (req.url === '/order/page' || req.url === '/order/arrived') return res.writeHead(200, { 'content-type': 'text/html' }).end('<title>order</title><img src="/order/pixel.png">');
+    if (req.url === '/order/storage-frame') return res.writeHead(200, { 'content-type': 'text/html' }).end('<script>navigator.storage.estimate().then((e) => parent.postMessage(e.quota - e.usage, "*"))</script>');
+    if (req.url === '/order/worker.js') return res.writeHead(200, { 'content-type': 'text/javascript' }).end(`fetch('/order/from-worker').then(() => postMessage(1))`);
     if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(SEAT_FACETS);
     if (req.url === '/never') return; // left hanging on purpose
     if (req.url.includes('/availability')) return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from([1, 2, 3]));
@@ -532,6 +541,62 @@ app.whenReady().then(async () => {
     assert.equal(results.autoOTP, '482913');
     assert.deepEqual(textChestRequests[0], { number: '18045550100', auth: `Basic ${Buffer.from('tc-e2e-key:').toString('base64')}` });
 
+    // Requests leave with their headers in Chrome's order (read from Chrome 158, see chrome-requests.js): a
+    // navigation leads with the client hints (after a redirect they follow Sec-Fetch-Dest), a worker's script
+    // and its own requests carry none, Accept-Language follows Accept-Encoding, three headers of a script's own
+    // (Ticketmaster's bot check sends that) sit where Chrome's header table puts them, and the tab's site icon
+    // is asked for as the page asks for an image.
+    await openIn(loginTab, 'https://e2e.ticketmaster.com/order/page');
+    await loginTab.executeJavaScript(`new Promise((done) => { fetch('/order/from-page'); fetch('/order/bot-check', { headers: { 'x-kpsdk-ct': '1', 'x-kpsdk-h': '2', 'x-kpsdk-v': '3' } }); new Worker('/order/worker.js').onmessage = () => done(1); })`);
+    const seatRequest = (address) => waitFor(() => seatRequests.find((r) => r.path === address), `the request for ${address}`);
+    results.headerOrder = {};
+    for (const address of ['/order/page', '/order/from-page', '/order/bot-check', '/order/worker.js', '/order/from-worker', '/order/pixel.png', '/favicon.ico']) results.headerOrder[address] = (await seatRequest(address)).order;
+    assert.match(results.headerOrder['/order/page'], /^sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform upgrade-insecure-requests user-agent accept sec-fetch-site /);
+    assert.match(results.headerOrder['/order/from-page'], /^sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept sec-fetch-site /);
+    assert.match(results.headerOrder['/order/bot-check'], /^x-kpsdk-ct x-kpsdk-v sec-ch-ua-platform user-agent x-kpsdk-h sec-ch-ua sec-ch-ua-mobile accept sec-fetch-site /);
+    assert.equal(results.headerOrder['/order/worker.js'], 'accept sec-fetch-site sec-fetch-mode sec-fetch-dest referer user-agent accept-encoding accept-language');
+    assert.equal(results.headerOrder['/order/from-worker'], 'user-agent accept sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language');
+    for (const order of Object.values(results.headerOrder)) assert.match(order, /accept-encoding accept-language( cookie)?$/);
+    const requestShape = async (address) => { const { headers, order } = await seatRequest(address); return { order, ...Object.fromEntries(['accept', 'referer', 'user-agent', 'sec-ch-ua', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest'].map((name) => [name, headers[name]])) }; };
+    assert.deepEqual(await requestShape('/favicon.ico'), await requestShape('/order/pixel.png'), 'the site icon is asked for as the page asks for an image');
+    // Widevine is there, as in Chrome, when the engine is the castlabs build (the module comes from Google).
+    results.widevine = await loginTab.executeJavaScript(`navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]).then((access) => access.keySystem, (error) => error.name)`);
+    if (components) assert.equal(results.widevine, 'com.widevine.alpha');
+    // What Ticketmaster's bot check reads on sign-in answers as in Chrome (measured in Chrome 158; traced on
+    // the real page 2026-12-13). Storage is "what the site uses + 10 GiB" in the page and in another site's
+    // frame, not this computer's free disk space; nothing is kept for good unasked; the device list names no
+    // speaker; what Chrome allows or refuses by itself reads the same, and what it would ask about is refused;
+    // window.chrome has Chrome's members, made by the engine, with no page function replaced.
+    results.chromeFace = await loginTab.executeJavaScript(`(async () => {
+      const otherSite = new Promise((done) => addEventListener('message', (e) => done(e.data), { once: true }));
+      const frame = document.createElement('iframe');
+      frame.src = 'https://collector.e2e-other.example/order/storage-frame';
+      document.body.append(frame);
+      const estimate = await navigator.storage.estimate();
+      const states = {};
+      for (const name of ['background-sync', 'periodic-background-sync', 'clipboard-read', 'persistent-storage', 'local-network-access', 'notifications']) states[name] = (await navigator.permissions.query({ name })).state;
+      let toStringIsNative = false;
+      try { Object.setPrototypeOf(Function.prototype.toString, Object.create(Function.prototype.toString)); } catch { toStringIsNative = true; }
+      return {
+        page: estimate.quota - estimate.usage, otherSite: await otherSite, persisted: await navigator.storage.persisted(),
+        namedDevices: (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.label || d.deviceId).length,
+        states, chrome: Object.keys(chrome).join(), csi: Function.prototype.toString.call(chrome.csi), app: Object.keys(chrome.app).join(),
+        startE: chrome.csi().startE - Math.round(performance.timeOrigin), protocol: chrome.loadTimes().connectionInfo, toStringIsNative,
+      };
+    })()`);
+    assert.deepEqual(results.chromeFace, {
+      page: 10 * 2 ** 30, otherSite: 10 * 2 ** 30, persisted: false, namedDevices: 0,
+      states: { 'background-sync': 'granted', 'periodic-background-sync': 'denied', 'clipboard-read': 'denied', 'persistent-storage': 'denied', 'local-network-access': 'denied', notifications: 'denied' },
+      chrome: 'loadTimes,csi,app', csi: 'function () { [native code] }', app: 'isInstalled,getDetails,getIsInstalled,installState,runningState,InstallState,RunningState',
+      startE: 0, protocol: results.chromeFace.protocol, toStringIsNative: true,
+    });
+    assert.match(results.chromeFace.protocol, /^(h2|http\/1\.1)$/, 'chrome.loadTimes() names the protocol the page came over');
+    await run('navigate', 'https://e2e.ticketmaster.com/order/moved');
+    results.headerOrder['/order/moved'] = (await seatRequest('/order/moved')).order;
+    results.headerOrder['/order/arrived'] = (await seatRequest('/order/arrived')).order;
+    assert.match(results.headerOrder['/order/moved'], /^sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform upgrade-insecure-requests /);
+    assert.match(results.headerOrder['/order/arrived'], /^upgrade-insecure-requests user-agent accept sec-fetch-site sec-fetch-mode (sec-fetch-user )?sec-fetch-dest sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform accept-encoding accept-language/);
+
     // Seat prices: available standard seats take our colour for their price; sold seats, resale seats and
     // the sections are left alone. The price key starts folded and opens with a click.
     // The page never stops loading (its iframe hangs), so read it without waiting for the load to end.
@@ -544,13 +609,28 @@ app.whenReady().then(async () => {
       if (exceptionDetails) throw new Error(result.description || exceptionDetails.text);
       return result.value;
     });
-    // Every page and its workers say plain Chromium (never Google Chrome) with a clean user agent (no "Electron").
+    // Every page and its workers say Google Chrome (Electron alone would say Chromium), with Chrome's own
+    // user agent: the major version only, and no "Electron". They also read as US English whatever this
+    // computer is set to. The worker answers from its first statement, and it starts from a blob: URL,
+    // which is the one that read the computer's languages before it was held.
+    const identity = `({ brands: navigator.userAgentData.brands.map((b) => b.brand), languages: navigator.languages.join(), language: navigator.language, locale: Intl.DateTimeFormat().resolvedOptions().locale })`;
     results.identity = await waitFor(() => seatPage(`new Promise((done, reject) => {
-      const w = new Worker(URL.createObjectURL(new Blob(['postMessage(navigator.userAgentData.brands.map((b) => b.brand))'], { type: 'text/javascript' })));
+      const w = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(`postMessage(${identity})`)}], { type: 'text/javascript' })));
       w.onerror = (e) => reject(new Error(e.message));
-      w.onmessage = (e) => { w.terminate(); done({ page: navigator.userAgentData.brands.map((b) => b.brand), worker: e.data, ua: navigator.userAgent }); };
+      w.onmessage = (e) => { w.terminate(); done({ page: ${identity}, worker: e.data, ua: navigator.userAgent }); };
     })`), 'the page identity');
-    assert.ok(results.identity.page.includes('Chromium') && !results.identity.page.includes('Google Chrome') && results.identity.worker.includes('Chromium') && !results.identity.worker.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
+    assert.ok(results.identity.page.brands.includes('Google Chrome') && / Chrome\/\d+\.0\.0\.0 /.test(results.identity.ua) && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
+    assert.deepEqual(results.identity.worker, results.identity.page, 'a worker reads what its page reads');
+    assert.deepEqual({ ...results.identity.page, brands: null }, { brands: null, languages: 'en-US,en', language: 'en-US', locale: 'en-US' });
+    assert.deepEqual([...new Set(requests.map((r) => r.language))], ['en-US,en;q=0.9'], 'every request names the same languages');
+    // The same drawing gives the same picture on an OffscreenCanvas in the page and in a worker, as in Chrome.
+    const picture = `(() => { const ctx = new OffscreenCanvas(120, 40).getContext('2d'); ctx.fillStyle = '#069'; ctx.font = '16px Arial'; ctx.fillText('Cwm fjord', 4, 24); return ctx.getImageData(0, 0, 120, 40).data.reduce((h, v) => Math.imul(h ^ v, 16777619) >>> 0, 2166136261); })()`;
+    results.picture = await seatPage(`new Promise((done, reject) => {
+      const w = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(`postMessage(${picture})`)}], { type: 'text/javascript' })));
+      w.onerror = (e) => reject(new Error(e.message));
+      w.onmessage = (e) => { w.terminate(); done({ page: ${picture}, worker: e.data }); };
+    })`);
+    assert.equal(results.picture.worker, results.picture.page, 'a worker draws what its page draws');
     const seatColours = () => seatPage(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
     const green = ['#0b6b34', 'rgb(11, 107, 52)'];
@@ -1062,10 +1142,14 @@ app.whenReady().then(async () => {
       const v = pageViews().find((view) => view.getVisible())?.webContents;
       return v && !v.isLoading() && v.getURL().endsWith('/signin') && v;
     }, 'sign-in page');
-    // A sign-in page is not inspected, yet it is on its proxy's clock too, and the panel knows it is.
-    assert.equal(signin.debugger.isAttached(), false, 'a sign-in page has no page debugger');
+    // A sign-in page is a page like any other: the same overrides, so its workers are on the proxy's clock
+    // too and its time functions are the built-in ones (1.0.13 to 1.0.16 replaced them in the page, which
+    // left a worker on this computer's clock and read as tampering).
     assert.equal(await signin.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), deltaZone, 'a sign-in page follows the proxy clock');
-    await new Promise((resolve) => setTimeout(resolve, 300)); // past the re-apply that follows the debugger leaving
+    assert.deepEqual(await signin.executeJavaScript(`new Promise((done) => {
+      const w = new Worker(URL.createObjectURL(new Blob(['postMessage(Intl.DateTimeFormat().resolvedOptions().timeZone)'], { type: 'text/javascript' })));
+      w.onmessage = (e) => { w.terminate(); done([e.data, Date.now.name, Function.prototype.toString.call(Intl.DateTimeFormat)]); };
+    })`), [deltaZone, 'now', 'function DateTimeFormat() { [native code] }'], 'a sign-in page: its worker on the proxy clock, built-in time functions');
     assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, 'no clock warning on a sign-in page');
     results.fillNext = await ui(`window.fleet.invoke('autofillSubmit', undefined, 0)`);
     assert.equal(results.fillNext.submitted, 'Continue', JSON.stringify(results.fillNext));
@@ -1093,7 +1177,8 @@ app.whenReady().then(async () => {
     assert.equal(popupPreferences.nodeIntegration, false, 'popup cannot access Node');
     await run('closeTab');
 
-    // Native APIs apply on reload without replacing the account session or its proxy.
+    // Page functions are native by default (a bot check notices changed ones). Turning the setting off
+    // changes them on reload, without replacing the account session or its proxy.
     const nativePixels = `(() => {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 4;
@@ -1103,38 +1188,47 @@ app.whenReady().then(async () => {
       return [...ctx.getImageData(0, 0, 4, 4).data];
     })()`;
     const redPixels = Array.from({ length: 16 }, () => [255, 0, 0, 255]).flat();
-    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'existing API modifications remain the default');
     const cookieBeforeNative = await signin.executeJavaScript('document.cookie');
     const proxyBeforeNative = requests.at(-1).user;
-    await ui(`document.querySelector('#settings-open').click()`);
-    await ui(`document.querySelector('#setting-native-apis').click()`);
-    await waitFor(() => ui(`window.fleet.getUpdateInfo().then((info) => info.settings.nativePageAPIs === true)`), 'native APIs enabled');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8')).nativePageAPIs, true, 'compatibility preference persisted');
-    await ui(`document.querySelector('#settings-close').click()`);
-    await run('reload');
-    await waitFor(() => !signin.isLoading(), 'native sign-in reload');
-    assert.deepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'canvas rendering and readback stay unmodified');
+    assert.deepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'canvas rendering and readback are unmodified by default');
     assert.equal(await signin.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), deltaZone, 'the clock setting is unchanged by native page APIs, on a sign-in page too');
     assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, 'no clock warning with native page APIs');
     assert.equal(await signin.executeJavaScript(`(() => {
       const buffer = new AudioBuffer({ length: 128, sampleRate: 44100 });
       return [...buffer.getChannelData(0)].every((sample) => sample === 0);
     })()`), true, 'audio buffers stay unmodified');
-    assert.equal(await signin.executeJavaScript('document.cookie'), cookieBeforeNative, 'reload keeps login cookies');
-    assert.equal(requests.at(-1).user, proxyBeforeNative, 'reload keeps the proxy');
     assert.deepEqual(await signin.executeJavaScript(`new Promise((resolve) => {
       const frame = document.createElement('iframe');
       frame.onload = () => { resolve(frame.contentWindow.eval(${JSON.stringify(nativePixels)})); frame.remove(); };
       frame.src = '/login';
       document.body.append(frame);
     })`), redPixels, 'subframes also keep native APIs');
-    await ui(`window.fleet.saveSettings({ nativePageAPIs: false })`);
+    await ui(`document.querySelector('#settings-open').click()`);
+    assert.equal(await ui(`document.querySelector('#setting-native-apis').checked`), true, 'the setting shows as on');
+    await ui(`document.querySelector('#setting-native-apis').click()`);
+    await waitFor(() => ui(`window.fleet.getUpdateInfo().then((info) => info.settings.nativePageAPIs === false)`), 'native APIs turned off');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8')).nativePageAPIs, false, 'the choice is saved');
+    await ui(`document.querySelector('#settings-close').click()`);
     await run('reload');
-    await waitFor(() => !signin.isLoading(), 'compatibility disabled reload');
-    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'disabling compatibility restores existing behavior');
+    await waitFor(() => !signin.isLoading(), 'reload with the modifications');
+    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'the modifications apply once the setting is off');
+    assert.equal(await signin.executeJavaScript('document.cookie'), cookieBeforeNative, 'reload keeps login cookies');
+    assert.equal(requests.at(-1).user, proxyBeforeNative, 'reload keeps the proxy');
+    // With the modifications on, a worker draws what its page draws: the session's canvas noise is in both.
+    const drawn = `(() => { const ctx = new OffscreenCanvas(120, 40).getContext('2d'); ctx.fillStyle = '#069'; ctx.font = '16px Arial'; ctx.fillText('Cwm fjord', 4, 24); return ctx.getImageData(0, 0, 120, 40).data.reduce((h, v) => Math.imul(h ^ v, 16777619) >>> 0, 2166136261); })()`;
+    results.noisyPicture = await signin.executeJavaScript(`new Promise((done, reject) => {
+      const w = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(`postMessage(${drawn})`)}], { type: 'text/javascript' })));
+      w.onerror = (e) => reject(new Error(e.message));
+      w.onmessage = (e) => { w.terminate(); done({ page: ${drawn}, worker: e.data }); };
+    })`);
+    assert.equal(results.noisyPicture.worker, results.noisyPicture.page, 'a worker draws what its page draws with the modifications on');
+    await ui(`window.fleet.saveSettings({ nativePageAPIs: true })`);
+    await run('reload');
+    await waitFor(() => !signin.isLoading(), 'reload back to native');
+    assert.deepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'turning the setting back on restores the native functions');
 
-    // Leaving a sign-in page puts the proxy's clock back before the next page's first script runs: by a
-    // link, and by the redirect a finished login answers with.
+    // The page a sign-in leads to is on the proxy's clock from its first script: by a link, and by the
+    // redirect a finished login answers with.
     for (const [how, path, lands] of [['a link', '/after-link', '/after-link'], ['a redirect', '/signin/return', '/after-redirect']]) {
       signin.executeJavaScript(`location.href = ${JSON.stringify(path)}`).catch(() => {});
       await waitFor(() => !signin.isLoading() && signin.getURL().endsWith(lands), `left the sign-in page by ${how}`);

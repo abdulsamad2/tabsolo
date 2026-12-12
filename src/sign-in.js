@@ -1,8 +1,8 @@
 'use strict';
 
-// A document whose job is to sign the user in. These pages are not given the page debugger: seat
-// prices, the proxy clock and the Chrome identity override all attach it, and a sign-in page that
-// is being inspected often never finishes drawing its form. Event pages are not sign-in pages.
+// A document whose job is to sign the user in. Its network traffic is not read for seat prices (it is
+// not a seat map). In every other way it is a page like any other: same identity, same proxy clock.
+// Event pages are not sign-in pages.
 const SIGN_IN_HOST = /^(auth|identity|login|signin|sign-in|accounts|secure|sso|oauth|id)\./i;
 
 function signInURL(url) {

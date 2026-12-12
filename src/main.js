@@ -20,7 +20,7 @@ for (const file of ['.env.local', '.env']) {
 }
 
 const {
-  app, BrowserWindow, WebContentsView, Menu, Notification, clipboard, dialog, ipcMain, nativeImage, net, safeStorage, session, shell,
+  app, BrowserWindow, WebContentsView, Menu, Notification, clipboard, components, dialog, ipcMain, nativeImage, net, safeStorage, session, shell,
 } = require('electron');
 
 // The app icon as a runtime image. electron-builder embeds build/icon.* into the installer, but that
@@ -35,13 +35,14 @@ const { checkProxies: checkProxyReputations } = require('./reputation');
 const { createOrderStatusStore } = require('./orderStatus');
 const { checkAll: checkAllAccounts } = require('./accountHealth');
 const { requestVia } = require('./request');
-const { clockSkewFrom, clockShiftSource } = require('./clock');
+const { clockSkewFrom } = require('./clock');
 const { pathToFileURL } = require('node:url');
 const { ACTIONS, DEFAULT_BY_ID, resolveAccelerators } = require('./shortcuts');
 const { buildSeatMatchScript } = require('./seat-match-script');
 const { orderEvent, pageEvent, sameEvent, orderForPage, PAGE_EVENT_SCRIPT } = require('./event-match');
 const { newPrices, addFacets, addStandard, STANDARD_PRICE_READER, buildSeatPriceScript } = require('./seat-prices');
 const { buildRecorderScript } = require('./recorder-script');
+const { MASKING, CANVAS_NOISE, workerNoiseScript } = require('./noise-script');
 const { buildReplayerScript } = require('./replayer-script');
 const { signInURL } = require('./sign-in');
 const playbooksStore = require('./playbooks');
@@ -72,27 +73,37 @@ const UA_OS_TOKEN = process.platform === 'darwin'
   : process.platform === 'win32'
     ? 'Windows NT 10.0; Win64; x64'
     : 'X11; Linux x86_64';
-const CLEAN_USER_AGENT = `Mozilla/5.0 (${UA_OS_TOKEN}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_FULL_VERSION} Safari/537.36`;
-// Chromium's GREASE brand for this major version (embedder_support/user_agent_utils.cc), plus Chromium
-// itself — deliberately NO "Google Chrome" brand, so the app presents as plain Chromium (what the engine
-// really is), like Jancy: nothing claimed that the engine can't back up. The debugger's user-agent
-// override (pushPageUA) makes every page, its workers and its iframes report this same list, so these
-// headers, navigator.userAgentData and the workers all agree.
-const GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
-const GREASE_BRAND = `Not${GREASE_CHARS[CHROME_MAJOR_VERSION % 11]}A${GREASE_CHARS[(Number(CHROME_MAJOR_VERSION) + 1) % 11]}Brand`;
-const GREASE_VERSION = ['8', '99', '24'][CHROME_MAJOR_VERSION % 3];
-const CH_BRANDS = [[GREASE_BRAND, GREASE_VERSION], ['Chromium', CHROME_MAJOR_VERSION]];
-const CH_FULL_BRANDS = [[GREASE_BRAND, `${GREASE_VERSION}.0.0.0`], ['Chromium', CHROME_FULL_VERSION]];
+// Chrome's user agent string names only the major version (Chrome/156.0.0.0); the full one is a client hint.
+const CLEAN_USER_AGENT = `Mozilla/5.0 (${UA_OS_TOKEN}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR_VERSION}.0.0.0 Safari/537.36`;
+// Chrome's brand list for this version (chrome-requests.js): what Chrome itself and Jancy report (measured
+// 2026-12-12; Jancy is not plain Chromium). The debugger's user-agent override (pushPageUA) makes every
+// page, its workers and its iframes report this same list, so these headers, navigator.userAgentData and
+// the workers all agree.
+const { chromeBrands, requestHeaders, iconRequestHeaders } = require('./chrome-requests');
+const { brands: CH_BRANDS, fullVersionList: CH_FULL_BRANDS } = chromeBrands(CHROME_FULL_VERSION);
 const chHeader = (list) => list.map(([brand, version]) => `"${brand}";v="${version}"`).join(', ');
 const CH_UA_BRANDS = chHeader(CH_BRANDS);
 const CH_UA_FULL = chHeader(CH_FULL_BRANDS);
 const CH_UA_PLATFORM = process.platform === 'darwin' ? '"macOS"' : process.platform === 'win32' ? '"Windows"' : '"Linux"';
 app.userAgentFallback = CLEAN_USER_AGENT;
-// navigator.languages is the OS language list in every page and Web Worker, and nothing in Electron
-// changes that (--lang, --accept-lang and setUserAgent's languages only reach the header or the UI).
-// So the Accept-Language header follows the same OS list (see stealthifySession): a header that says
-// en-US while the page and its workers say otherwise is the kind of mismatch anti-bot stacks flag.
-// Users anywhere in the world then look like a local Chrome; the OS language settings are what sites see.
+// Every tab reads as US English whatever this computer is set to, as Jancy's engine does (measured
+// 2026-12-12). --lang sets the locale itself (navigator.language, Intl, number and date formats) in every
+// page and worker. navigator.languages is that locale plus the OS language list and no switch changes
+// it, so the debugger overrides it in each page, iframe and worker (prepareFrameTarget), and the
+// Accept-Language header says the same (stealthifySession). A shared worker is out of the debugger's
+// reach and lists en-US alone.
+const PAGE_LANGUAGES = 'en-US,en';
+// What a request says of this browser, for requestHeaders and iconRequestHeaders.
+const CHROME_ID = {
+  userAgent: CLEAN_USER_AGENT,
+  hints: new Map([['sec-ch-ua', CH_UA_BRANDS], ['sec-ch-ua-mobile', '?0'], ['sec-ch-ua-platform', CH_UA_PLATFORM]]),
+  fullVersionList: CH_UA_FULL,
+  acceptLanguage: 'en-US,en;q=0.9', // the header Chromium makes of PAGE_LANGUAGES
+};
+app.commandLine.appendSwitch('lang', 'en-US'); // before app.ready
+// A frame of another site keeps one storage area whatever page it sits in, as Chrome did before 115:
+// reportChromeStorage names storage by address alone and would not reach such a frame otherwise. Before app.ready.
+app.commandLine.appendSwitch('disable-features', 'ThirdPartyStoragePartitioning');
 // Block Chromium's silent NTLM/Negotiate response on Windows — an unrestricted allowlist by default
 // means an AD-joined machine would send DOMAIN\user credentials to any intranet host that asks.
 // Must be set before app.ready.
@@ -114,15 +125,14 @@ function partitionSeed(partition) {
   return (hash >>> 0).toString(16);
 }
 
-// Rewrites the TabSolo/Electron tokens out of request headers for a session. Electron sends no
-// Sec-CH-UA client hints on navigations (only on fetches), and a Chrome UA without them is a one-line
-// bot check, so the three low-entropy hints Chrome sends on every https request are added here, first
-// in the header list like Chrome orders them. Idempotent: each session is patched once; later calls for the same session are no-ops.
+// Makes every request of a session read as Chrome's: the user agent without the TabSolo/Electron tokens, the
+// Google Chrome client hints, and the headers in Chrome's order (requestHeaders, chrome-requests.js).
+// Idempotent: each session is patched once; later calls for the same session are no-ops.
 // Every request waits on this process for the callback, so it was measured (2026-12-06) whether the debugger's
-// user-agent override makes it redundant: it does not. With the override Chromium adds the three hints itself to
-// a document's images, scripts and fetches (Chrome brand included), but still none to navigations or to anything
-// a worker requests, and webRequest's `types` filter can't skip just images (it rejects 'other', which covers
-// service-worker scripts and prefetches). So it stays on every request; keep this process's event loop light instead.
+// user-agent override makes it redundant: it does not. With the override Chromium adds the three low hints
+// itself to a document's images, scripts and fetches (Chrome brand included), but none to navigations, and
+// webRequest's `types` filter can't skip just images (it rejects 'other', which covers service-worker
+// scripts and prefetches). So it stays on every request; keep this process's event loop light instead.
 // Also installs a default-deny permission handler so sites can't silently get mic/camera/geolocation
 // — Electron's default-allow leaks mic/camera device labels (incl. "iPhone Microphone"), identifies
 // the user's hardware, and shows up as "Audio/Video Permissions: Granted Permanently" on fingerprint
@@ -131,32 +141,32 @@ const stealthedSessions = new WeakSet();
 function stealthifySession(ses) {
   if (!ses || stealthedSessions.has(ses)) return;
   stealthedSessions.add(ses);
-  // The header lists what navigator.languages reports: Chromium's locale first, then the OS languages.
-  try { ses.setUserAgent(CLEAN_USER_AGENT, [...new Set([app.getLocale(), ...app.getPreferredSystemLanguages()])].join(',')); } catch {}
+  // The Accept-Language header lists what navigator.languages reports.
+  try { ses.setUserAgent(CLEAN_USER_AGENT, PAGE_LANGUAGES); } catch {}
   // A saved session keeps its logins for next time, including the ones held in a cookie with no expiry date.
   if (ses.isPersistent()) ses.cookies.on('changed', (_event, cookie, _cause, removed) => { if (!removed && cookie.session) keepLoginsSoon(ses); });
-  ses.webRequest.onBeforeSendHeaders((details, callback) => {
-    // Sign-in requests keep the client hints Chromium sends itself. With no debugger override there
-    // Chromium already sends them, as plain Chromium, on every request; and dropping hints the site
-    // already asked for is what leaves the login form spinning.
-    const signingIn = signInURL(details.url);
-    const headers = !signingIn && details.url.startsWith('https://')
-      ? { 'sec-ch-ua': CH_UA_BRANDS, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': CH_UA_PLATFORM }
-      : {};
-    for (const [key, value] of Object.entries(details.requestHeaders)) {
-      const lower = key.toLowerCase();
-      if (lower === 'user-agent') headers[key] = /Electron|TabSolo/i.test(String(value)) || !signingIn ? CLEAN_USER_AGENT : value;
-      else if (!signingIn && (lower === 'sec-ch-ua' || lower === 'sec-ch-ua-mobile' || lower === 'sec-ch-ua-platform')) continue;
-      else if (!signingIn && lower === 'sec-ch-ua-full-version-list') headers[key] = CH_UA_FULL;
-      else headers[key] = value;
-    }
-    callback({ requestHeaders: headers });
+  // A redirected navigation asks again under the same request id, and Chrome writes that request differently.
+  // shortcut: ids are not taken out when a navigation ends, only the oldest past 200; they are never reused.
+  const redirected = new Set();
+  ses.webRequest.onBeforeRedirect((details) => {
+    if (details.resourceType !== 'mainFrame' && details.resourceType !== 'subFrame') return;
+    redirected.add(details.id);
+    if (redirected.size > 200) redirected.delete(redirected.values().next().value);
   });
+  ses.webRequest.onBeforeSendHeaders((details, callback) => {
+    callback({ requestHeaders: requestHeaders(details.requestHeaders, details.url, CHROME_ID, redirected.has(details.id)) });
+  });
+  // What a new Chrome profile would ask the user about is refused, and what it allows without asking is
+  // allowed (measured against Chrome 158 by the names the engine asks with): Ticketmaster's bot check reads
+  // some fifty of these states on sign-in. The engine can only answer yes or no, never "ask". Refusing
+  // speaker-selection also keeps the names of this computer's speakers out of a page's device list.
   const PRIVACY_DENIED = new Set([
     'media', 'mediaKeySystem', 'geolocation', 'notifications', 'midi', 'midiSysex',
     'serial', 'hid', 'usb', 'bluetooth', 'display-capture', 'camera', 'microphone',
-    'background-sync', 'ambient-light-sensor', 'accelerometer', 'gyroscope', 'magnetometer',
+    'ambient-light-sensor', 'accelerometer', 'gyroscope', 'magnetometer',
     'window-placement', 'window-management', 'local-fonts', 'idle-detection',
+    'persistent-storage', 'speaker-selection', 'clipboard-read', 'periodic-background-sync',
+    'captured-surface-control', 'local-network-access', 'local-network', 'loopback-network',
   ]);
   try {
     ses.setPermissionRequestHandler((_wc, permission, callback) => callback(!PRIVACY_DENIED.has(permission)));
@@ -1084,6 +1094,7 @@ function loadSessionState() {
 }
 
 async function startSession(newConfig) {
+  await widevineReady;
   config = newConfig;
   writeData('config.json', config);
   const runtimeConfig = config.proxySource === 'remote'
@@ -1273,10 +1284,10 @@ function createTab({ url = config.startURL, opener = null, after = null, select 
   else tabs.splice(anchor + 1, 0, tab);
 
   if (popup) {
+    // Chromium loads a popup itself, at once: its identity goes in now, so its first page already reads
+    // as its opener does. Its clock waits for that page, as before.
+    pushPageUA(tab.view.webContents);
     tab.view.webContents.once('did-finish-load', () => {
-      const contents = tab.view.webContents;
-      if (holdSignIn(contents, contents.getURL())) return;
-      pushPageUA(contents);
       preparePageClock(tab).catch((error) => notify(`Popup clock setup failed: ${error.message}`));
     });
   } else loadWhenReady(tab, ready, url);
@@ -1716,7 +1727,7 @@ function createView(tab) {
     if (!current()) return;
     const source = Array.isArray(favicons) && favicons.length > 0 ? favicons[0] : null;
     tab.faviconSource = source;
-    const icon = await faviconDataURL(contents.session, source);
+    const icon = await faviconDataURL(contents.session, source, contents.getURL());
     // The tab may have moved on, or got a newer icon, while this one was downloading.
     if (!current() || tab.faviconSource !== source) return;
     tab.favicon = icon;
@@ -1728,11 +1739,11 @@ function createView(tab) {
     if (tab.favicon) { tab.favicon = null; sendFavicon(tab); }
     tab.faviconSource = null;
     // about:blank is only the document the timezone override needs before the real page.
-    // A sign-in document must not inherit the debugger the previous page was using.
-    if (details.url !== 'about:blank') {
-      if (holdSignIn(contents, details.url)) releasePageDebugger(contents);
-      else reapplyPageClock(tab);
-    }
+    if (details.url !== 'about:blank') reapplyPageClock(tab);
+  });
+  // After the handler above: that one gives a debugger that is new its identity first.
+  contents.on('did-start-navigation', (details) => {
+    if (current() && !details.isSameDocument) reportChromeStorage(contents, details.url);
   });
   // Seat prices (Settings → Browsing): Ticketmaster's own availability data is read as it arrives, through
   // the debugger the page clock already uses, so the page makes no extra request and sees no hook.
@@ -1743,7 +1754,6 @@ function createView(tab) {
       // Off Ticketmaster, and on a sign-in page, network inspection must stop. Auth pages are not seat maps.
       if (tab.networkEvents && contents.debugger.isAttached()) contents.debugger.sendCommand('Network.disable').catch(() => {});
       tab.networkEvents = false;
-      if (signInURL(details.url)) releasePageDebugger(contents);
       return;
     }
     if (!attachPageDebugger(contents)) return;
@@ -1751,7 +1761,8 @@ function createView(tab) {
     contents.debugger.sendCommand('Network.enable').catch(() => {});
   });
   contents.debugger.on('message', (_event, method, params) => {
-    if (method === 'Target.attachedToTarget' && current()) prepareChildTarget(tab, contents, params);
+    // Not only for the current view: a new worker is held until prepareChildTarget lets it start.
+    if (method === 'Target.attachedToTarget') prepareChildTarget(tab, contents, params);
   });
   contents.debugger.on('message', async (_event, method, params) => {
     const prices = tab.seatPrices;
@@ -1787,7 +1798,6 @@ function createView(tab) {
     }
   });
   contents.debugger.on('detach', () => {
-    clockShift.delete(contents); // its new-document script went with the session; re-add on reattach.
     if (!current() || contents.isDestroyed() || contents.isDevToolsOpened()) return;
     setTimeout(() => current() && reapplyPageClock(tab), 50);
   });
@@ -1818,14 +1828,6 @@ function createView(tab) {
     maybeAutoOTP(tab);
   });
   contents.on('did-stop-loading', () => { if (current()) maybeAutoOTP(tab); });
-  contents.on('will-redirect', (_event, url, isInPlace, isMainFrame) => {
-    if (!current() || !isMainFrame || isInPlace) return;
-    const leaving = pageOnSignIn(contents);
-    if (holdSignIn(contents, url)) releasePageDebugger(contents);
-    // A sign-in that redirects back to the site: that page would start with no debugger, and so on this
-    // computer's clock, so its clock goes back on before it loads.
-    else if (leaving) reapplyPageClock(tab);
-  });
   contents.on('did-start-loading', () => {
     if (!current()) return;
     tab.error = null;
@@ -1934,17 +1936,17 @@ async function fetchJSONVia(ses, url, proxy) {
 }
 
 // This computer's clock error vs real time, learned from the Date header the proxy lookups already get.
-// Pages whose clock follows a proxy are shifted by it (clockShiftSource) so a wrong computer clock still
-// shows the right time next to the proxy's zone; the computer's own clock is never touched.
+// It is only reported. A page's Date is never changed: a changed Date reads as tampering to any site
+// (and a page's workers kept the real clock anyway), Jancy leaves it alone too, and the computer's own
+// clock is the user's to set.
 let clockSkewMs = 0;
 function noteClockSkew(serverDateMs) {
   const skew = clockSkewFrom(serverDateMs, Date.now(), clockSkewMs); // the same error read again is not a change
   if (skew === clockSkewMs) return;
   clockSkewMs = skew;
-  for (const tab of tabs) {
-    const contents = tab.view?.webContents;
-    if (contents && !contents.isDestroyed()) pushPageClockShift(contents, !!tab.pageZone);
-  }
+  if (!skew) return;
+  const minutes = Math.max(1, Math.round(Math.abs(skew) / 60000));
+  notify(`This computer's clock is about ${minutes} minute${minutes === 1 ? '' : 's'} ${skew > 0 ? 'slow' : 'fast'}. Sites compare it with their own, so turn on "Set time automatically" in this computer's date and time settings.`);
 }
 
 /**
@@ -2011,28 +2013,6 @@ function fallbackZone(tab) {
     || null;
 }
 
-// Whether each page's document is a sign-in one, by where its latest main-frame navigation is heading.
-// getURL() still names the old page while the next one loads, so going by it kept the debugger (and with
-// it the proxy's clock) off the page a sign-in leads to. Checked before any debugger command so a clock
-// lookup that finishes late cannot reattach while the form is open.
-const signInPages = new WeakMap();
-
-function holdSignIn(contents, url) {
-  const hold = signInURL(url);
-  if (contents && !contents.isDestroyed() && (hold || (url && url !== 'about:blank'))) signInPages.set(contents, hold);
-  return hold;
-}
-
-function pageOnSignIn(contents) {
-  return !!contents && (signInPages.get(contents) ?? signInURL(contents.getURL?.()));
-}
-
-/** Drops the page debugger so a sign-in document is not inspected. DevTools the user opened stays. */
-function releasePageDebugger(contents) {
-  if (!contents || contents.isDestroyed() || contents.isDevToolsOpened?.()) return;
-  try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch {}
-}
-
 function attachPageDebugger(contents) {
   if (!contents || contents.isDestroyed()) return false;
   if (contents.debugger.isAttached()) return true;
@@ -2046,11 +2026,11 @@ function attachPageDebugger(contents) {
 
 // ---------- Client hints ----------
 //
-// Electron's pages call themselves Chromium. The debugger's user-agent override keeps each page plain
-// Chromium (no "Electron"), with Chromium's own platform version, architecture and bitness (read once from a hidden
-// page, so they are exactly what this build would say). The override reaches the page's workers by
-// itself; cross-origin iframes are separate debugger targets, so each is attached as it appears and given
-// the same user agent and the tab's clock without pausing their startup.
+// Electron's pages call themselves Chromium and list the OS languages. The debugger's user-agent override
+// tells each page it is Google Chrome in US English, with Chromium's own platform version, architecture
+// and bitness (read once from a hidden page, so they are exactly what this build would say). The brand
+// reaches the page's workers by itself; the languages do not, and cross-origin iframes are separate
+// debugger targets, so each iframe and worker is attached as it appears and given the same.
 const UA_HINTS = ['architecture', 'bitness', 'model', 'platform', 'platformVersion', 'wow64', 'formFactors'];
 const asBrands = (list) => list.map(([brand, version]) => ({ brand, version }));
 let uaMetadata = null;
@@ -2079,61 +2059,89 @@ function loadUAMetadata() {
   return uaMetadataReady;
 }
 
-const AUTO_ATTACH = {
+// A debugger session has one auto-attach setting, and workers and iframes need opposite ones. A worker is
+// held at its first statement until it has the languages: one started from a blob: URL otherwise reads
+// the OS list first (measured: 5 to 26 of 30). A held iframe never starts at all (measured), so iframes
+// are attached running. So a frame's own session holds its workers, and a second session to the same
+// frame attaches its iframes. If the debugger goes away, Chromium starts the held workers by itself.
+const WORKER_ATTACH = {
+  autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+  filter: [{ type: 'worker' }, { type: 'service_worker' }, { exclude: true }],
+};
+const IFRAME_ATTACH = {
   autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
   filter: [{ type: 'iframe' }, { exclude: true }],
 };
-const uaOverride = () => ({ userAgent: CLEAN_USER_AGENT, userAgentMetadata: uaMetadata });
-
-/** Makes a page (and, through auto-attach, its iframes) identify as plain Chromium. Sent before the first navigation; nothing until the metadata is known. */
-function pushPageUA(contents) {
-  if (!uaMetadata || !contents || contents.isDestroyed() || pageOnSignIn(contents) || !attachPageDebugger(contents)) return;
-  contents.debugger.sendCommand('Emulation.setUserAgentOverride', uaOverride()).catch(() => {});
-  contents.debugger.sendCommand('Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
-}
-
-/** Applies identity and clock settings to a running cross-origin frame. */
-// shortcut: a frame keeps the clock it was given even if the tab's zone changes later, until it navigates; track child sessions if that shows.
-function prepareChildTarget(tab, contents, params) {
-  const send = (method, args) => contents.debugger.sendCommand(method, args, params.sessionId).catch(() => {});
-  send('Target.setAutoAttach', AUTO_ATTACH);
-  if (uaMetadata) send('Emulation.setUserAgentOverride', uaOverride());
-  if (tab.pageZone) send('Emulation.setTimezoneOverride', { timezoneId: tab.pageZone });
-  if (tab.pageZone && settings.matchProxyTimezone && clockSkewMs) {
-    send('Page.enable');
-    send('Page.addScriptToEvaluateOnNewDocument', { source: clockShiftSource(clockSkewMs), runImmediately: true });
-  }
-}
-
-// The clock shift currently installed on a page: { id, skew }. Re-added after a reattach (detach clears it).
-const clockShift = new WeakMap();
+const uaOverride = () => ({ userAgent: CLEAN_USER_AGENT, acceptLanguage: PAGE_LANGUAGES, userAgentMetadata: uaMetadata });
+// navigator.connection is left as measured. Jancy's engine fixes it at 10 Mbps / 50 ms, and the debugger's
+// Network.overrideNetworkState can say the same, but a page loses it at its next same-site navigation
+// (measured 2026-12-12), and a speed that changes between two pages of one site is worse than a real one.
+// Frames whose second session is on its way: it announces itself the way a new iframe does.
+const secondSessions = new Set();
+const identified = new WeakSet(); // pages whose debugger already carries all of this
 
 /**
- * Shifts a page's Date by this computer's clock error when `follow` (the tab is on its proxy's clock) and
- * the error is real, so a wrong computer clock still shows the right time. Removes it otherwise. The
- * override only relabels the zone; this corrects the absolute time the page reads.
+ * Makes a frame (the page, or a cross-origin iframe by its session) and, through auto-attach, its
+ * workers and iframes read as Google Chrome in US English.
  */
-// shortcut: main world + its iframes only — Web Workers and performance.timeOrigin keep the computer's
-// clock; widen to workers (CDP has no absolute-time override) if a site is caught cross-checking them.
-async function pushPageClockShift(contents, follow) {
-  if (!contents || contents.isDestroyed() || pageOnSignIn(contents) || !attachPageDebugger(contents)) return;
-  const skew = follow && settings.matchProxyTimezone ? clockSkewMs : 0;
-  const prev = clockShift.get(contents);
-  if ((prev?.skew ?? 0) === skew) return;
-  try {
-    await contents.debugger.sendCommand('Page.enable');
-    if (prev) await contents.debugger.sendCommand('Page.removeScriptToEvaluateOnNewDocument', { identifier: prev.id }).catch(() => {});
-    clockShift.delete(contents);
-    if (skew) {
-      const { identifier } = await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: clockShiftSource(skew), runImmediately: true });
-      clockShift.set(contents, { id: identifier, skew });
-    }
-  } catch {}
+function prepareFrameTarget(contents, sessionId, targetId) {
+  const send = (method, args, session = sessionId) => contents.debugger.sendCommand(method, args, session);
+  send('Emulation.setUserAgentOverride', uaOverride()).catch(() => {});
+  send('Target.setAutoAttach', WORKER_ATTACH).catch(() => {});
+  (async () => {
+    targetId ||= (await send('Target.getTargetInfo')).targetInfo.targetId;
+    secondSessions.add(targetId);
+    const second = await send('Target.attachToTarget', { targetId, flatten: true });
+    await send('Target.setAutoAttach', IFRAME_ATTACH, second.sessionId);
+  })().catch(() => secondSessions.delete(targetId)); // the frame or the debugger is gone
+}
+
+const CHROME_STORAGE = 10 * 2 ** 30;
+/**
+ * Tells the site a frame is loading from the storage size Chrome tells it: what the site has stored + 10 GiB
+ * (Chrome 148 on; measured in Chrome 158). Electron counts every site's storage as unlimited, and a page then
+ * reads this computer's free disk space to the byte, the same number in every tab and account. Ticketmaster's
+ * bot check and its sign-in page's device collector both read it.
+ */
+// shortcut: the number is set when the frame starts to load and does not grow as the page stores more, which Chrome's does; and the engine ignores it where less than 10 GiB is free (a nearly full disk, or a temporary tab, whose session lives in memory). Both need an engine change.
+function reportChromeStorage(contents, url) {
+  if (!/^https?:\/\//.test(url) || !contents.debugger.isAttached()) return;
+  const { origin } = new URL(url);
+  contents.debugger.sendCommand('Storage.getUsageAndQuota', { origin })
+    .then(({ usage }) => contents.debugger.sendCommand('Storage.overrideQuotaForOrigin', { origin, quotaSize: usage + CHROME_STORAGE }))
+    .catch(() => {}); // the tab or its debugger is gone
+}
+
+/** Gives a page its identity (see prepareFrameTarget), once per debugger. Sent before the first navigation; nothing until the metadata is known. */
+function pushPageUA(contents) {
+  if (!uaMetadata || !contents || contents.isDestroyed() || !attachPageDebugger(contents) || identified.has(contents)) return;
+  identified.add(contents);
+  contents.debugger.once('detach', () => identified.delete(contents));
+  prepareFrameTarget(contents);
+}
+
+/** Gives a new cross-origin iframe or worker of a tab its identity and clock. A worker is held until this lets it start. */
+// shortcut: a frame keeps the clock it was given even if the tab's zone changes later, until it navigates; track child sessions if that shows.
+function prepareChildTarget(tab, contents, params) {
+  const { type, targetId } = params.targetInfo;
+  if (secondSessions.delete(targetId)) return;
+  const send = (method, args) => contents.debugger.sendCommand(method, args, params.sessionId).catch(() => {});
+  if (type === 'iframe') {
+    prepareFrameTarget(contents, params.sessionId, targetId);
+    if (tab.pageZone) send('Emulation.setTimezoneOverride', { timezoneId: tab.pageZone });
+    return;
+  }
+  send('Emulation.setUserAgentOverride', uaOverride());
+  // A held worker gets the page's canvas noise before its own first statement. One that is already
+  // running is left alone: its script has run, and patching it now would change its answers midway.
+  if (params.waitingForDebugger && !settings.nativePageAPIs) send('Runtime.evaluate', { expression: workerNoiseScript(partitionSeed(tab.partition)) });
+  send('Target.setAutoAttach', WORKER_ATTACH); // its own workers
+  send('Runtime.runIfWaitingForDebugger');
 }
 
 /** Applies `zone` ('' = this computer's clock) to one page. Resolves false if Chromium rejects it. */
 function pushPageZone(contents, zone) {
-  if (pageOnSignIn(contents) || !attachPageDebugger(contents)) return Promise.resolve(false);
+  if (!attachPageDebugger(contents)) return Promise.resolve(false);
   return contents.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: zone || '' })
     .then(() => true)
     .catch(() => false);
@@ -2178,17 +2186,10 @@ async function preparePageClock(tab) {
   }
   tab.timezone = assigned || lookedUp;
   const zone = settings.matchProxyTimezone && proxy ? (assigned || lookedUp || fallbackZone(tab)) : null;
-  if (pageOnSignIn(contents)) {
-    // No debugger on a sign-in page: its preload applies this zone in the page instead (browser:signin-identity).
-    tab.pageZone = zone;
-    releasePageDebugger(contents);
-    sendState();
-    return;
-  }
   if (!zone) {
     // Nothing to follow: leave the computer's clock, and don't attach a debugger just to say so.
     tab.pageZone = null;
-    if (contents.debugger.isAttached()) { await setPageZone(contents, ''); pushPageClockShift(contents, false); }
+    if (contents.debugger.isAttached()) await setPageZone(contents, '');
     sendState();
     return;
   }
@@ -2198,7 +2199,6 @@ async function preparePageClock(tab) {
   // known proxy zone back to this computer's clock just because the ack was slow.
   await setPageZone(contents, zone);
   if (tab.proxy !== proxy || !tabs.includes(tab)) return;
-  pushPageClockShift(contents, true);
   sendState();
 }
 
@@ -2206,15 +2206,10 @@ async function preparePageClock(tab) {
 function reapplyPageClock(tab) {
   const contents = tab.view?.webContents;
   if (!contents || contents.isDestroyed() || contents.isDevToolsOpened?.()) return;
-  // A sign-in page has no debugger: its preload applies tab.pageZone itself (browser:signin-identity), so
-  // the zone is kept. Treating that as a rejected override is what left the tab, and every page after the
-  // sign-in, on this computer's clock.
-  if (pageOnSignIn(contents)) return;
   const zone = settings.matchProxyTimezone ? (tab.pageZone || '') : '';
   if (!zone && !contents.debugger.isAttached()) return;
-  // Coming back from a sign-in page (or DevTools) the debugger is new: its identity and iframe overrides went with the old one.
+  // After DevTools the debugger is new: its identity and iframe overrides went with the old one.
   if (!contents.debugger.isAttached()) pushPageUA(contents);
-  pushPageClockShift(contents, !!zone);
   pushPageZone(contents, zone).then((ok) => {
     if (!ok && zone && tabs.includes(tab) && tab.view?.webContents === contents) {
       tab.pageZone = null;
@@ -2261,15 +2256,11 @@ function loadWhenReady(tab, ready, url) {
   tab.gate = gate;
   return Promise.resolve(ready).then(async () => {
     if (tab.gate !== gate) return;
-    // The page's first script must already see the Chromium identity and the proxy's timezone, not this
+    // The page's first script must already see Google Chrome and the proxy's timezone, not this
     // computer's. But a failure here (e.g. the view was swapped mid-lookup) must never strand the gate:
     // the page not loading at all, with refresh dead too, is far worse than a tab on the computer's clock.
-    try { await uaMetadataReady; } catch {}
+    try { await uaMetadataReady; pushPageUA(tab.view.webContents); } catch {}
     if (tab.gate !== gate) return;
-    const contents = tab.view?.webContents;
-    if (holdSignIn(contents, gate.url)) releasePageDebugger(contents);
-    else try { pushPageUA(contents); } catch {}
-    // A sign-in page too: it gets no debugger, but its preload needs the proxy's zone before it loads.
     try { await preparePageClock(tab); } catch {}
     if (tab.gate !== gate) return;
     tab.gate = null;
@@ -3959,18 +3950,43 @@ let lastStateJSON = '';
 // address itself: that request would leave from this computer without the tab's proxy or cookies.
 // shortcut: icons over 50 KB are dropped (every tab's icon travels with each state update), raise if real sites need it.
 const FAVICON_MAX_BYTES = 50_000;
-async function faviconDataURL(tabSession, url) {
+async function faviconDataURL(tabSession, url, pageURL) {
   if (typeof url !== 'string') return null;
   if (url.startsWith('data:image/')) return url.length <= FAVICON_MAX_BYTES * 1.4 ? url : null;
   if (!/^https?:\/\//.test(url)) return null;
-  try {
-    const res = await tabSession.fetch(url, { signal: AbortSignal.timeout(10_000) });
-    if (!res.ok || Number(res.headers.get('content-length')) > FAVICON_MAX_BYTES) return null;
-    const bytes = Buffer.from(await res.arrayBuffer());
-    if (bytes.length === 0 || bytes.length > FAVICON_MAX_BYTES) return null;
-    const type = (res.headers.get('content-type') || '').split(';')[0].trim();
-    return `data:${type.startsWith('image/') ? type : 'image/x-icon'};base64,${bytes.toString('base64')}`;
-  } catch { return null; }
+  const icon = await requestIcon(tabSession, url, pageURL).catch(() => null);
+  if (!icon || icon.bytes.length === 0) return null;
+  const type = String(icon.type || '').split(';')[0].trim();
+  return `data:${type.startsWith('image/') ? type : 'image/x-icon'};base64,${icon.bytes.toString('base64')}`;
+}
+
+// The icon is asked for exactly as Chrome asks for it (iconRequestHeaders): the site sees this request, and a
+// plain download from this process is one no browser makes. Resolves to null for an answer that is not a
+// success or is over the size limit.
+function requestIcon(tabSession, url, pageURL) {
+  return new Promise((resolve, reject) => {
+    const request = net.request({
+      session: tabSession, url, origin: /^https?:/.test(pageURL) ? new URL(pageURL).origin : undefined,
+      credentials: 'include', priority: 'medium', priorityIncremental: true,
+    });
+    for (const [name, value] of iconRequestHeaders(url, pageURL, CHROME_ID)) request.setHeader(name, value);
+    const timer = setTimeout(() => request.abort(), 10_000);
+    const done = (result) => { clearTimeout(timer); resolve(result); };
+    request.on('response', (response) => {
+      const chunks = [];
+      let size = 0;
+      if (response.statusCode < 200 || response.statusCode > 299) { request.abort(); return done(null); }
+      response.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > FAVICON_MAX_BYTES) { request.abort(); done(null); } else chunks.push(chunk);
+      });
+      response.on('end', () => done({ type: response.headers['content-type'], bytes: Buffer.concat(chunks) }));
+      response.on('error', () => done(null));
+    });
+    request.on('abort', () => done(null));
+    request.on('error', reject);
+    request.end();
+  });
 }
 
 // Icons travel on their own, not inside every state update: 50 tabs' icons are too much to stringify ten times a second.
@@ -4929,7 +4945,14 @@ ipcMain.handle('license:deactivate', async () => {
   return result;
 });
 
+// Chrome has Widevine, and so does the castlabs build of Electron (`components`; plain Electron has neither).
+// That build fetches the module from Google on a first launch, and a page that asks before it is in place
+// is told there is none: a browsing session waits for it.
+// shortcut: waits 15 s at most and then goes on without it, which only a first launch that is offline meets.
+let widevineReady;
+
 app.whenReady().then(async () => {
+  widevineReady = components && Promise.race([components.whenReady().catch(() => {}), new Promise((done) => setTimeout(done, 15000))]);
   // macOS takes its dock icon from the app bundle, which is Electron's default in dev and whenever
   // the OS icon cache is stale; setting it here makes the running app always show TabSolo.
   if (process.platform === 'darwin' && !APP_ICON.isEmpty()) { try { app.dock.setIcon(APP_ICON); } catch {} }
@@ -5007,7 +5030,7 @@ app.on('will-quit', () => {
  * opens, including a check that finished before the window had loaded.
  */
 const UPDATE_CHECK_INTERVAL = 2 * 60 * 60 * 1000;
-const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: false, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true, throttleBackground: true, freshStart: false };
+const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: true, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true, throttleBackground: true, freshStart: false };
 let settings = { ...SETTINGS_DEFAULTS };
 let autoUpdater = null;
 let updateStatus = { kind: 'idle' };
@@ -5028,11 +5051,16 @@ function loadSettings() {
     settings.clockZone = typeof saved.clockZone === 'string' ? saved.clockZone : null;
     settings.restoreZone = typeof saved.restoreZone === 'string' ? saved.restoreZone : null;
     settings.pendingLaunch = saved.pendingLaunch === true;
+    // Native page APIs became the default after 1.0.16: Ticketmaster's bot check ran a second time on the
+    // sign-in page whenever the page functions were changed. An "off" saved before that was only the old
+    // default, so it is switched on once; from then on the choice is the user's.
+    settings.nativeByDefault = true;
+    if (saved.nativeByDefault !== true) settings.nativePageAPIs = true;
     settings.groupNames = saved.groupNames && typeof saved.groupNames === 'object'
       ? Object.fromEntries(Object.entries(saved.groupNames).filter(([, v]) => typeof v === 'string'))
       : {};
   } catch {
-    settings = { ...SETTINGS_DEFAULTS, activeGroup: null, groupNames: {}, clockZone: null, restoreZone: null, pendingLaunch: false };
+    settings = { ...SETTINGS_DEFAULTS, activeGroup: null, groupNames: {}, clockZone: null, restoreZone: null, pendingLaunch: false, nativeByDefault: true };
   }
 }
 
@@ -5134,22 +5162,9 @@ function startAutoUpdater() {
     if (autoUpdater && updateStatus.kind === 'downloaded') setImmediate(() => autoUpdater.quitAndInstall());
   });
   ipcMain.handle('settings:save', (_event, input) => saveSettings(input));
-  ipcMain.on('browser:native-page-apis', (event) => {
-    event.returnValue = settings.nativePageAPIs;
-  });
-
-  // A sign-in page gets no CDP overrides (its debugger is detached so the form isn't inspected), so the
-  // preload applies the tab's zone and this computer's clock error in the page instead — only here, only
-  // on a real sign-in page. That closes the biggest login tell: a clock that doesn't match the proxy IP.
-  // Every other page uses the clean CDP override and gets '' here (no JS patch). Identity needs nothing:
-  // the app presents as plain Chromium, which is what a page with no override already reports.
-  ipcMain.on('browser:signin-identity', (event) => {
-    const tab = pageOnSignIn(event.sender) ? tabs.find((t) => t.view?.webContents === event.sender) : null;
-    const zone = (tab && settings.matchProxyTimezone && tab.pageZone) || '';
-    event.returnValue = {
-      zone,
-      skew: (zone && clockSkewMs) || 0, // 0 = no measured error: leave the computer's clock
-    };
+  // The stealth preload asks on every navigation, so changing the setting only needs a reload.
+  ipcMain.on('browser:page-script', (event) => {
+    event.returnValue = settings.nativePageAPIs ? null : { masking: MASKING, canvas: CANVAS_NOISE };
   });
 
   if (!app.isPackaged) {
