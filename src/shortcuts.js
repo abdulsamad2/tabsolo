@@ -25,6 +25,7 @@ const ACTIONS = [
   { id: 'forward',      group: 'Navigation', label: 'Forward',              accelerator: process.platform === 'darwin' ? 'Cmd+]' : 'Alt+Right', scope: 'menu' },
   { id: 'nextTab',      group: 'Navigation', label: 'Next tab',             accelerator: 'Ctrl+Tab',                scope: 'menu' },
   { id: 'previousTab',  group: 'Navigation', label: 'Previous tab',         accelerator: 'Ctrl+Shift+Tab',          scope: 'menu' },
+  { id: 'jumpSlot',     group: 'Navigation', label: 'Jump to tab 1–9',      accelerator: 'CmdOrCtrl+Shift+1…9 / Alt+1…9', scope: 'both' },
 
   // Multi-tab ----------------------------------------------------------------------------------
   { id: 'bulkAutoLogin',    group: 'Multi-tab', label: 'Auto-login on selected tabs',    accelerator: 'CmdOrCtrl+1', scope: 'both' },
@@ -35,6 +36,7 @@ const ACTIONS = [
 
   // Tabs ---------------------------------------------------------------------------------------
   { id: 'newTab',           group: 'Tabs', label: 'New tab',                      accelerator: 'CmdOrCtrl+T',       scope: 'menu' },
+  { id: 'openCleanTab',     group: 'Tabs', label: 'New clean tab (unused account)', accelerator: 'CmdOrCtrl+Shift+N', scope: 'menu' },
   { id: 'closeTab',         group: 'Tabs', label: 'Close current tab',            accelerator: 'CmdOrCtrl+W',       scope: 'menu' },
   { id: 'reopenClosed',     group: 'Tabs', label: 'Reopen last closed tab',       accelerator: 'CmdOrCtrl+Shift+T', scope: 'menu' },
   { id: 'duplicate',        group: 'Tabs', label: 'Duplicate tab',                accelerator: 'CmdOrCtrl+Shift+D', scope: 'menu' },
@@ -52,7 +54,7 @@ const ACTIONS = [
 
   // Other --------------------------------------------------------------------------------------
   { id: 'toolsPanel',       group: 'Other', label: 'Toggle the side panel',       accelerator: 'CmdOrCtrl+\\',     scope: 'menu' },
-  { id: 'noteTimestamp',    group: 'Other', label: 'Insert timestamp in note',    accelerator: 'CmdOrCtrl+Shift+T (inside the note)', scope: 'renderer' },
+  { id: 'noteTimestamp',    group: 'Other', label: 'Insert timestamp in note',    accelerator: 'CmdOrCtrl+; (inside the note)', scope: 'renderer' },
   { id: 'devtools',         group: 'Other', label: 'Open page DevTools',          accelerator: process.platform === 'darwin' ? 'Alt+Cmd+I' : 'Ctrl+Shift+I', scope: 'menu' },
   { id: 'help',             group: 'Other', label: 'Open this cheat sheet',       accelerator: '?',                scope: 'renderer' },
 ];

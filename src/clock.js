@@ -84,18 +84,6 @@ function clockSkewFrom(serverDateMs, nowMs, current = 0) {
 }
 
 /**
- * A main-world script that advances Date by `skewMs` so the page reads the real time; '' when there's
- * nothing to fix. instanceof, Date's statics and Date.parse/UTC (absolute, no shift) stay intact; only
- * "now" moves. A document is shifted once: sent again with a new error it would shift the already
- * shifted clock, so a page whose Date.now is no longer the built-in one is left as it is.
- */
-function clockShiftSource(skewMs) {
-  if (!skewMs) return '';
-  return `(()=>{if(Date.now.name!=='now')return;const s=${Math.trunc(skewMs)},N=Date.now.bind(Date);try{Date.now=()=>N()+s;`
-    + `globalThis.Date=new Proxy(Date,{construct:(T,a)=>a.length?new T(...a):new T(N()+s)});}catch(e){}})()`;
-}
-
-/**
  * Minutes behind UTC for `tzId` at `date` — what Date.prototype.getTimezoneOffset returns — DST-aware;
  * 0 when the zone is unknown. The stealth preload mirrors this algorithm inline (a sandboxed preload
  * can't require this module); this copy exists so the arithmetic is unit-tested.
@@ -113,4 +101,4 @@ function tzOffsetMinutes(tzId, date) {
   }
 }
 
-module.exports = { windowsZoneFor, majorityZone, clockSkewFrom, clockShiftSource, tzOffsetMinutes, CLOCK_SKEW_MIN_MS };
+module.exports = { windowsZoneFor, majorityZone, clockSkewFrom, tzOffsetMinutes, CLOCK_SKEW_MIN_MS };

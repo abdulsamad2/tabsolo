@@ -18,7 +18,8 @@ env.TABSOLO_SKIP_LICENSE = '1';
 
 function run(label, file, extraEnv = {}) {
   process.stdout.write(`\n▶ ${label}\n`);
-  const result = spawnSync(electron, [path.join(__dirname, file)], { env: { ...env, ...extraEnv }, encoding: 'utf8' });
+  // The real macOS keychain can wait forever on a prompt nobody sees; the flag does nothing elsewhere.
+  const result = spawnSync(electron, ['--use-mock-keychain', path.join(__dirname, file)], { env: { ...env, ...extraEnv }, encoding: 'utf8' });
   const output = `${result.stdout}${result.stderr}`.split('\n').filter((line) => line && !/^\[\d/.test(line)).join('\n');
   process.stdout.write(`${output}\n`);
   if (result.status !== 0) {

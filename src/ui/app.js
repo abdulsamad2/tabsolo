@@ -194,6 +194,7 @@ function renderTabs() {
       el.setAttribute('role', 'tab');
       el.innerHTML = '<span class="pin-dot" hidden title="Pinned"></span><span class="slot"></span><img class="favicon" alt="" hidden><span class="spinner" hidden></span>'
         + '<span class="title"></span>'
+        + '<span class="profile-tag" hidden></span>'
         + '<span class="order-chip" hidden title="Attached order"></span>'
         + '<span class="note-dot" hidden title="Has a note"></span><span class="timer" hidden></span>'
         + '<span class="load-bar" hidden></span>'
@@ -202,6 +203,9 @@ function renderTabs() {
     existing.delete(key);
     el.querySelector('.slot').textContent = tab.slot;
     el.querySelector('.title').textContent = tab.title;
+    const ptag = el.querySelector('.profile-tag');
+    if (tab.profileName) { ptag.textContent = tab.profileName; ptag.hidden = false; }
+    else ptag.hidden = true;
     el.querySelector('.spinner').hidden = !tab.loading;
     el.querySelector('.load-bar').hidden = !tab.loading;
     el.querySelector('.note-dot').hidden = !tab.note;
@@ -285,6 +289,7 @@ function renderToolbar() {
   $('[data-cmd="forward"]').disabled = !tab?.canGoForward;
   const reload = $('#reload');
   reload.textContent = tab?.loading ? '×' : '↻';
+  reload.classList.toggle('loading', Boolean(tab?.loading)); // its icon, in styles.css
   reload.title = tab?.loading ? 'Stop' : 'Reload (Ctrl/⌘ R)';
   for (const button of document.querySelectorAll('[data-cmd="burn"], [data-cmd="burnAll"]')) {
     button.disabled = !state.perTabProxies;
@@ -319,13 +324,25 @@ function renderToolbar() {
   if (clearBtn) {
     const n = selectedTabIds().length;
     if (multi.size > 0 && n > 1) {
-      clearBtn.textContent = `🧹 Clear ${n} tabs`;
+      clearBtn.textContent = `Clear ${n} tabs`;
       clearBtn.title = `Clear cookies on all ${n} selected tabs.`;
       clearBtn.dataset.mode = 'bulk';
     } else {
-      clearBtn.textContent = '🧹 Clear tab';
+      clearBtn.textContent = 'Clear tab';
       clearBtn.title = "Clear this tab's cookies, cache and saved logins, give it a new IP from the pool, and reload";
       clearBtn.dataset.mode = 'single';
+    }
+  }
+  const quickLoginBtn = $('#quick-login-btn');
+  if (quickLoginBtn) {
+    const ids = selectedTabIds();
+    const withProfile = ids.filter((id) => state.tabs.find((t) => t.id === id)?.profileId);
+    if (multi.size > 0 && ids.length > 1) {
+      quickLoginBtn.textContent = `Quick login (${withProfile.length || ids.length})`;
+      quickLoginBtn.disabled = withProfile.length === 0 && profiles.length === 0;
+    } else {
+      quickLoginBtn.textContent = 'Quick login';
+      quickLoginBtn.disabled = !tab && profiles.length === 0;
     }
   }
 }
@@ -453,7 +470,7 @@ noteEl.addEventListener('blur', flushNote);
 // Cmd/Ctrl + Shift + T inside the note inserts the current time, so a rep can mark events as they
 // happen ("22:04 joined queue", "22:11 reached checkout") without reaching for the mouse.
 noteEl.addEventListener('keydown', (event) => {
-  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.key.toLowerCase() !== 't') return;
+  if (!(event.metaKey || event.ctrlKey) || event.key !== ';') return;
   event.preventDefault();
   const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const start = noteEl.selectionStart ?? noteEl.value.length;
@@ -462,8 +479,8 @@ noteEl.addEventListener('keydown', (event) => {
   noteEl.setRangeText(insert, start, end, 'end');
   noteEl.dispatchEvent(new Event('input', { bubbles: true }));
 });
-$('#note-copy').addEventListener('click', () => command('copy', undefined, noteEl.value));
-$('#note-insert').addEventListener('click', () => command('insertText', state.selectedId, noteEl.value));
+$('#note-copy').addEventListener('click', (event) => { command('copy', undefined, noteEl.value); flashButton(event.currentTarget); });
+$('#note-insert').addEventListener('click', (event) => { command('insertText', state.selectedId, noteEl.value); flashButton(event.currentTarget, '✓ Inserted'); });
 
 $('#snippet-edit').addEventListener('click', () => {
   editingSnippets = !editingSnippets;
@@ -498,18 +515,42 @@ $('#snippet-form').addEventListener('submit', async (event) => {
 
 // ---------- Profiles ----------
 
+function flashButton(button, text = '✓', ms = 1100) {
+  if (!button) return;
+  if (!button.dataset.origLabel) button.dataset.origLabel = button.textContent;
+  clearTimeout(button._flashTimer);
+  button.textContent = text;
+  button.classList.add('flash-ok');
+  button._flashTimer = setTimeout(() => {
+    button.textContent = button.dataset.origLabel;
+    button.classList.remove('flash-ok');
+    delete button.dataset.origLabel;
+  }, ms);
+}
+
 function showNotice(text, timeout) {
   const notice = $('#notice');
-  notice.textContent = text;
-  notice.hidden = !text;
-  // Multi-line reports (import, test sync) need pre-wrap and a longer window to read.
-  const multiline = typeof text === 'string' && text.includes('\n');
-  notice.style.whiteSpace = multiline ? 'pre-wrap' : '';
+  if (!notice) return;
+  const clean = typeof text === 'string' ? text.trim() : '';
+  if (!clean) {
+    notice.hidden = true;
+    notice.textContent = '';
+    delete notice.dataset.tone;
+    return;
+  }
+  const multiline = clean.includes('\n');
+  notice.textContent = multiline ? clean.split('\n').filter(Boolean).join(' · ') : clean;
+  notice.title = clean;
+  if (/\b(fail|failed|error|cannot|can't|couldn't|invalid|rejected|expired|missing)\b/i.test(clean)) notice.dataset.tone = 'error';
+  else if (/\b(filled|copied|saved|imported|exported|signed in|completed|passed|connected)\b/i.test(clean)) notice.dataset.tone = 'ok';
+  else delete notice.dataset.tone;
+  notice.hidden = false;
   clearTimeout(showNotice.timer);
-  // Honour an explicit duration — error/action toasts (playbook, bulk, license) pass a longer time
-  // and used to be dropped at the default 5s.
-  const ms = timeout ?? (multiline ? 30000 : 5000);
-  if (text) showNotice.timer = setTimeout(() => { notice.hidden = true; notice.style.whiteSpace = ''; }, ms);
+  const ms = timeout ?? (multiline ? 15000 : notice.dataset.tone === 'error' ? 7000 : 4000);
+  showNotice.timer = setTimeout(() => {
+    notice.hidden = true;
+    delete notice.dataset.tone;
+  }, ms);
 }
 
 function describeImport(result) {
@@ -698,9 +739,7 @@ function renderProfileDetails(profile, tab) {
   // (review before submitting) stays on the Ctrl/⌘ Shift F shortcut.
   const fill = Object.assign(iconButton('Autofill', 'autofill-submit', "Fill the form and click the page's Continue/Save/Login button (Ctrl/⌘ Shift Enter). Ctrl/⌘ Shift F fills without submitting."), { id: 'autofill', className: 'primary-soft' });
   actions.append(fill);
-  if (profile.url) {
-    actions.append(Object.assign(iconButton('Auto login', 'auto-login', `Open ${profile.url}, fill the login form and sign in`), { className: '' }));
-  }
+  actions.append(Object.assign(iconButton('Quick login', 'auto-login', 'Open the login page for this account, fill credentials and sign in (⌘1)'), { className: 'quick-login-btn' }));
   if (profile.cards.length > 1) {
     const select = document.createElement('select');
     select.id = 'autofill-card';
@@ -873,7 +912,12 @@ function renderPickerList(tab = selectedTab()) {
       }));
     }
     text.append(name, Object.assign(document.createElement('span'), { textContent: p.email ?? '' }));
-    item.append(profileAvatar(p), text);
+    const signBtn = Object.assign(document.createElement('button'), {
+      type: 'button', className: 'picker-signin', textContent: 'Sign in',
+      title: `Assign ${p.profile} to this tab and run Quick Login`,
+    });
+    signBtn.dataset.quickSignin = p.id;
+    item.append(profileAvatar(p), text, signBtn);
     return item;
   }));
   if (matches.length === 0) {
@@ -909,6 +953,7 @@ const profileMenu = $('#profile-menu');
 function openProfileMenu(profile, anchor) {
   const rect = anchor.getBoundingClientRect();
   profileMenu.replaceChildren(
+    menuButton('🔑 Quick login on this tab', 'quick-login'),
     ...(profile.url ? [menuButton('🌐 Open homepage on this tab', 'open-url')] : []),
     menuButton('✏ Edit', 'edit'),
     menuButton(profile.favorite ? '☆ Unstar' : '★ Favorite', 'favorite'),
@@ -935,7 +980,16 @@ document.addEventListener('click', (event) => {
   if (!profileMenu.hidden && !event.target.closest('#profile-menu') && event.target.dataset.action !== 'menu') closeProfileMenu();
 });
 
-$('#profile-results').addEventListener('click', (event) => {
+$('#profile-results').addEventListener('click', async (event) => {
+  const quickBtn = event.target.closest('button[data-quick-signin]');
+  if (quickBtn) {
+    event.stopPropagation();
+    const profile = profiles.find((p) => p.id === quickBtn.dataset.quickSignin);
+    if (!profile) return;
+    togglePicker(false);
+    await quickLoginProfileOnTab(profile, state.selectedId);
+    return;
+  }
   const item = event.target.closest('li[data-id]');
   const profile = item && profiles.find((p) => p.id === item.dataset.id);
   if (!profile) return;
@@ -945,7 +999,6 @@ $('#profile-results').addEventListener('click', (event) => {
     runEventSearch(event, profile);
     return;
   }
-  // Picking a profile assigns it to the current tab and opens its homepage (login page) in its session.
   togglePicker(false);
   command('setProfile', state.selectedId, { profileId: profile.id, url: profile.url || null });
 });
@@ -964,6 +1017,7 @@ profileMenu.addEventListener('click', async (event) => {
   closeProfileMenu();
   const action = button.dataset.action;
   if (action === 'edit') openEditor(profile);
+  else if (action === 'quick-login') quickLoginProfileOnTab(profile, state.selectedId);
   else if (action === 'check') runCheckConnections();
   else if (action === 'favorite') {
     const result = await window.fleet.saveProfile({ id: profile.id, favorite: !profile.favorite });
@@ -1000,6 +1054,15 @@ document.addEventListener('keydown', (event) => {
   if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.code === 'Enter') {
     event.preventDefault();
     if (selectedTab()?.profileId) runFillNext();
+  }
+  if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && /^[1-9]$/.test(event.key) && !event.target.matches('input, textarea, [contenteditable]')) {
+    const n = Number(event.key);
+    const target = n === 9 ? state.tabs[state.tabs.length - 1] : state.tabs[n - 1];
+    if (target) {
+      event.preventDefault();
+      command('selectTab', target.id);
+      return;
+    }
   }
   // "?" (Shift+/) opens the shortcuts cheat sheet. Ignore when typing in an input.
   if (event.key === '?' && !event.target.matches('input, textarea, [contenteditable]')) {
@@ -2010,10 +2073,15 @@ function drawOrder(slot) {
   rows.push(actions);
 
   const facts = [['Order #', order.order_id], ['Send to', order.transfer_to_email], ['Problem', order.error_reason && titleCase(order.error_reason)]].filter(([, value]) => filled(value));
-  for (const [label, value] of facts) rows.push(detailRow(label, String(value)));
+  for (const [label, value] of facts) {
+    const extra = label === 'Send to' ? [iconButton('⇥', 'insert-note-value', 'Type transfer email into focused page field', { value: String(value), label })] : [];
+    rows.push(detailRow(label, String(value), { extra }));
+  }
   if (order.accounts?.length) {
     rows.push(detailHeading('Accounts with tickets'), ...order.accounts.slice(0, 3).map((account) => {
-      const row = detailRow(`${account.tickets} tix`, account.email);
+      const matched = profiles.find((p) => String(p.email ?? '').trim().toLowerCase() === String(account.email ?? '').trim().toLowerCase());
+      const extra = matched ? [iconButton('↗', 'switch-holder', `Switch tab to ${matched.profile}`, { profileId: matched.id })] : [];
+      const row = detailRow(`${account.tickets} tix`, account.email, { extra });
       row.title = (account.sections ?? []).length ? `Sections ${account.sections.join(', ')}` : '';
       return row;
     }));
@@ -2057,7 +2125,16 @@ function onNoteClick(slot, event) {
     renderOrderNote();
   } else if (action === 'copy') {
     command('copy', undefined, value);
-    showNotice(`Copied ${label}.`);
+    flashButton(button);
+  } else if (action === 'insert-note-value') {
+    command('insertText', state.selectedId, value);
+    flashButton(button);
+  } else if (action === 'switch-holder') {
+    const holder = profiles.find((p) => p.id === button.dataset.profileId);
+    if (holder) {
+      command('setProfile', state.selectedId, { profileId: holder.id, url: holder.url || null });
+      flashButton(button);
+    }
   } else if (action === 'open-event') {
     command('openOrderEvent', undefined, { url: value, orderId: held.order_id ?? held.id, event: orderEvent(held, true) });
   } else if (action === 'unpin') {
@@ -2085,8 +2162,10 @@ function confirmButton(order) {
  * of what happens, and Cancel as the safe default. Resolves true only for the yes button.
  */
 let confirmAnswer = null;
+let confirmInputMode = false;
 function ask({ title, text = '', facts = [], yes = 'OK', danger = false }) {
-  confirmAnswer?.(false); // one closed by Esc never answered
+  confirmAnswer?.(confirmInputMode ? null : false);
+  confirmInputMode = false;
   $('#confirm-order-title').textContent = title;
   const list = $('#confirm-order-facts');
   list.replaceChildren(...facts.filter(([, v]) => v).flatMap(([k, v]) => [
@@ -2094,16 +2173,38 @@ function ask({ title, text = '', facts = [], yes = 'OK', danger = false }) {
   ]));
   list.hidden = !list.childElementCount;
   $('#confirm-order-text').textContent = text;
+  const input = $('#confirm-order-input');
+  if (input) { input.hidden = true; input.value = ''; }
   const button = $('#confirm-order-yes');
   button.textContent = yes;
   button.classList.toggle('danger-yes', danger);
-  button.disabled = true; // the double-click that opened this window can't also say yes
+  button.disabled = true;
   setTimeout(() => { button.disabled = false; }, 600);
   setModal('#confirm-order-sheet', true);
   $('#confirm-order-cancel').focus();
   return new Promise((resolve) => { confirmAnswer = resolve; });
 }
-/** Confirms the sale in Automatiq after asking: TabSolo cannot take a confirmation back. */
+
+function askInput({ title, text = '', value = '', placeholder = '', yes = 'Save' }) {
+  confirmAnswer?.(confirmInputMode ? null : false);
+  confirmInputMode = true;
+  $('#confirm-order-title').textContent = title;
+  const list = $('#confirm-order-facts');
+  list.replaceChildren();
+  list.hidden = true;
+  $('#confirm-order-text').textContent = text;
+  const input = $('#confirm-order-input');
+  input.hidden = false;
+  input.value = value ?? '';
+  input.placeholder = placeholder;
+  const button = $('#confirm-order-yes');
+  button.textContent = yes;
+  button.classList.remove('danger-yes');
+  button.disabled = false;
+  setModal('#confirm-order-sheet', true);
+  setTimeout(() => { input.focus(); input.select(); }, 0);
+  return new Promise((resolve) => { confirmAnswer = resolve; });
+}
 function askConfirmOrder(order) {
   const mp = titleCase(order.marketplace || 'the marketplace');
   return ask({
@@ -2114,10 +2215,18 @@ function askConfirmOrder(order) {
 }
 function answerConfirm(yes) {
   const answer = confirmAnswer;
+  const wasInput = confirmInputMode;
   confirmAnswer = null;
+  confirmInputMode = false;
+  const val = $('#confirm-order-input')?.value ?? '';
+  if ($('#confirm-order-input')) $('#confirm-order-input').hidden = true;
   setModal('#confirm-order-sheet', false);
-  answer?.(yes);
+  answer?.(wasInput ? (yes ? val : null) : yes);
 }
+$('#confirm-order-input')?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); answerConfirm(true); }
+  else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); answerConfirm(false); }
+});
 $('#confirm-order-yes').addEventListener('click', () => answerConfirm(true));
 $('#confirm-order-cancel').addEventListener('click', () => answerConfirm(false));
 $('#confirm-order-sheet').addEventListener('click', (event) => { if (event.target === event.currentTarget) answerConfirm(false); });
@@ -2359,7 +2468,7 @@ $('#discovery-test').addEventListener('click', async () => {
 const NEEDS_ACTION = ['invoiced', 'pending', 'problem'];
 const OPEN_ORDERS = { status: NEEDS_ACTION.join(','), limit: 10, page: 1, orderBy: 'created_at', direction: 'desc' };
 // Default filter: hide orders the rep has already handled, so the queue only shows actionable work.
-const orderState = { orders: [], selected: null, loading: false, request: 0, filter: 'open' };
+const orderState = { orders: [], selected: null, loading: false, request: 0, filter: 'open', query: '' };
 const titleCase = (text) => String(text ?? '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 const shortDateTime = (value) => {
   if (!value) return '';
@@ -2464,10 +2573,20 @@ function renderOrderFilterBar() {
 // Applies the orderState.filter (All / Open / New / Working / Handled) to the fetched list before
 // rendering. 'Open' hides handled orders — the default so the queue only shows actionable work.
 function visibleOrders() {
-  const { orders, filter } = orderState;
-  if (filter === 'all') return orders;
-  if (filter === 'open') return orders.filter((o) => (o.localStatus ?? 'new') !== 'handled');
-  return orders.filter((o) => (o.localStatus ?? 'new') === filter);
+  const { orders, filter, query } = orderState;
+  const base = filter === 'all' ? orders
+    : filter === 'open' ? orders.filter((o) => (o.localStatus ?? 'new') !== 'handled')
+    : orders.filter((o) => (o.localStatus ?? 'new') === filter);
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return base;
+  return base.filter((o) => {
+    const hay = [
+      o.order_id, o.id, o.event_name, o.venue_name, o.city, o.state,
+      o.section, o.row, o.low_seat, o.high_seat, o.marketplace, o.transfer_to_email,
+      ...(o.accounts ?? []).map((a) => a.email),
+    ].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
 }
 
 function renderOrders() {
@@ -2616,15 +2735,41 @@ function renderOrderDetail() {
 }
 
 async function openOrders() {
+  orderCursor = null;
   setModal('#orders-sheet', true);
+  if (document.activeElement === $('#orders-search')) $('#orders-search').blur();
+  $('#orders-close')?.focus();
   await loadOrders();
 }
 
 $('#orders-open').addEventListener('click', openOrders);
-// The Orders page by keyboard: ↑/↓ move, Enter opens, C copies the event link.
+$('#orders-search')?.addEventListener('input', (event) => {
+  orderState.query = event.target.value;
+  renderOrders();
+});
+$('#orders-search')?.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('#orders-search').value) {
+    event.preventDefault();
+    event.stopPropagation();
+    $('#orders-search').value = '';
+    orderState.query = '';
+    renderOrders();
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    $('#orders-search').blur();
+    const first = visibleOrders()[0];
+    if (first) { orderCursor = first.id; renderOrders(); }
+  }
+});
 let orderCursor = null;
 document.addEventListener('keydown', (event) => {
   if ($('#orders-sheet').hidden || !$('#confirm-order-sheet').hidden || event.metaKey || event.ctrlKey || event.altKey || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  if (event.key === '/') {
+    event.preventDefault();
+    $('#orders-search')?.focus();
+    $('#orders-search')?.select();
+    return;
+  }
   const orders = visibleOrders();
   const at = orders.findIndex((o) => o.id === orderCursor);
   const current = orders[at];
@@ -2633,7 +2778,13 @@ document.addEventListener('keydown', (event) => {
     renderOrders();
     $('#orders-table tbody tr.kb-focus')?.scrollIntoView({ block: 'nearest' });
   } else if (event.key === 'Enter' && current) openOrder(current);
-  else if (event.key.toLowerCase() === 'c' && current && directURLOf(current)) {
+  else if (event.key === ' ' && current) {
+    orderState.selected = orderState.selected?.id === current.id ? null : current;
+    renderOrders();
+  } else if (event.key.toLowerCase() === 'h' && current) {
+    const next = current.localStatus === 'handled' ? 'new' : 'handled';
+    window.fleet.setOrderStatus(current.id, next).then(() => { current.localStatus = next; renderOrders(); }).catch(() => {});
+  } else if (event.key.toLowerCase() === 'c' && current && directURLOf(current)) {
     command('copy', undefined, directURLOf(current));
     showNotice('Copied the event link.');
   } else return;
@@ -2944,14 +3095,44 @@ function renderLaunchGroups() {
   }));
 }
 
-async function runAutoLogin() {
-  showNotice('🔑 Auto login running — opening the login page, filling in details, submitting…');
-  const result = await window.fleet.invoke('autoLogin', state.selectedId, 0);
+async function quickLoginProfileOnTab(profile, tabId = state.selectedId) {
+  if (!profile || !tabId) return;
+  const tab = state.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  if (tab.profileId !== profile.id) {
+    await window.fleet.invoke('setProfile', tabId, { profileId: profile.id, url: profile.url || null });
+  }
+  return runAutoLogin(tabId);
+}
+
+async function runAutoLogin(tabId = state.selectedId, triggerBtn = null) {
+  const tab = state.tabs.find((t) => t.id === tabId);
+  if (!tab?.profileId) {
+    setPanelOpen(true);
+    togglePicker(true);
+    showNotice('Pick an account (or click Sign in beside it) to run Quick Login.');
+    return;
+  }
+  showNotice(`Signing in as ${tab.profileName || 'account'}…`);
+  const result = await window.fleet.invoke('autoLogin', tabId, 0);
   if (!result) return;
   if (result.error) showNotice(result.error);
-  else if (result.otpFilled) showNotice(`Auto login signed in and filled an OTP (${result.otpFilled} field). Watch the page.`);
-  else showNotice(`Auto login filled ${result.filled} field(s) and clicked "${result.submitted}". Watch the page.`);
+  else {
+    if (triggerBtn) flashButton(triggerBtn, '✓ Submitted', 1500);
+    if (result.otpFilled) showNotice(`Signed in and filled OTP (${result.otpFilled} field).`);
+    else showNotice(`Filled ${result.filled} field(s) → ${result.submitted}.`);
+  }
 }
+
+$('#quick-login-btn')?.addEventListener('click', (event) => {
+  const ids = selectedTabIds();
+  if (multi.size > 0 && ids.length > 1) {
+    runBulkShortcut('autoLogin');
+    flashButton(event.currentTarget, `✓ ${ids.length} tabs`, 1400);
+    return;
+  }
+  runAutoLogin(state.selectedId, event.currentTarget);
+});
 
 $('#profile-details').addEventListener('click', async (event) => {
   const button = event.target.closest('button[data-action]');
@@ -2960,16 +3141,20 @@ $('#profile-details').addEventListener('click', async (event) => {
   if (!profile) return;
   const { action } = button.dataset;
   if (action === 'copy') {
+    if (event.shiftKey) {
+      command('insertText', state.selectedId, button.dataset.value);
+      flashButton(button);
+      return;
+    }
     command('copy', undefined, button.dataset.value);
-    showNotice(`Copied ${button.dataset.label}.`);
+    flashButton(button);
   } else if (action === 'copy-secret') {
     const result = await window.fleet.invoke('copySecret', state.selectedId, button.dataset.field);
-    showNotice(result?.error ?? `Copied ${button.dataset.label}.`);
+    if (result?.error) showNotice(result.error);
+    else flashButton(button);
   } else if (action === 'fetch-otp') {
     button.disabled = true;
     try {
-      // Watches for the code and fills it into the page; the background progress/result is surfaced
-      // via the notice bar from main. The one-shot (OTP-URL) path returns the code directly.
       const result = await window.fleet.invoke('watchOTP', state.selectedId);
       if (result?.code) {
         const t = selectedTab();
@@ -2982,9 +3167,9 @@ $('#profile-details').addEventListener('click', async (event) => {
       button.disabled = false;
     }
   } else if (action === 'unselect') command('setProfile', state.selectedId, null);
-  else if (action === 'autofill') runAutofill();
-  else if (action === 'autofill-submit') runFillNext();
-  else if (action === 'auto-login' && profile.url) runAutoLogin();
+  else if (action === 'autofill') runAutofill(button);
+  else if (action === 'autofill-submit') runFillNext(button);
+  else if (action === 'auto-login') runAutoLogin(state.selectedId, button);
   else if (action === 'menu') openProfileMenu(profile, button);
 });
 $('#profile-empty').addEventListener('click', (event) => {
@@ -3110,6 +3295,19 @@ function closeBulkAssign() {
   setProfileMode('list');
 }
 $('#profile-bulk-open').addEventListener('click', openBulkAssign);
+$('#profile-login-all')?.addEventListener('click', () => {
+  const targetTabs = state.tabs.filter((t) => t.profileId);
+  if (targetTabs.length === 0) return showNotice('Assign accounts to open tabs first.');
+  showNotice(`Quick login running on ${targetTabs.length} tab${targetTabs.length === 1 ? '' : 's'}…`);
+  for (const t of targetTabs) window.fleet.invoke('autoLogin', t.id, 0);
+});
+$('#profile-check-health')?.addEventListener('click', async () => {
+  showNotice('Checking account logins…');
+  const { results = [] } = (await window.fleet.checkAccountHealth()) ?? {};
+  const inCount = results.filter((r) => r.status === 'in').length;
+  const outCount = results.filter((r) => r.status === 'out').length;
+  showNotice(`Logged in: ${inCount} · Logged out: ${outCount} · Unknown: ${results.length - inCount - outCount}`);
+});
 $('#profile-bulk-cancel').addEventListener('click', closeBulkAssign);
 $('#bulk-list').addEventListener('change', (event) => {
   const id = event.target.dataset.id;
@@ -3354,18 +3552,20 @@ $('#editor-delete').addEventListener('click', async () => {
 });
 
 const selectedCard = () => Number($('#autofill-card')?.value) || 0;
-async function runAutofill() {
+async function runAutofill(triggerBtn = null) {
   const result = await window.fleet.invoke('autofill', state.selectedId, selectedCard());
   if (!result) return;
-  const cvvNote = result.cvvCard ? ` CVV is for card •••• ${result.cvvCard}.` : '';
-  showNotice(result.error ?? `Filled ${result.filled} field(s).${cvvNote} Review the form before submitting.`);
+  if (result.error) { showNotice(result.error); return; }
+  if (triggerBtn) flashButton(triggerBtn, `✓ Filled (${result.filled})`, 1300);
+  if (result.cvvCard) showNotice(`Filled ${result.filled} field(s) · CVV •••• ${result.cvvCard}`);
 }
-async function runFillNext() {
+async function runFillNext(triggerBtn = null) {
   const result = await window.fleet.invoke('autofillSubmit', state.selectedId, selectedCard());
   if (!result) return;
   if (result.error) showNotice(result.error);
   else if (result.expanded) showNotice(result.note ?? `Clicked "${result.expanded}".`);
-  else showNotice(`Filled ${result.filled} field(s), clicked "${result.submitted}". Watch the page.`);
+  else if (triggerBtn) flashButton(triggerBtn, `✓ ${result.submitted || 'Submitted'}`, 1400);
+  else showNotice(`Filled ${result.filled} field(s) → ${result.submitted}.`);
 }
 async function runCheckConnections() {
   const result = await window.fleet.invoke('diagnoseSync', state.selectedId);
@@ -3409,11 +3609,13 @@ function renderFavoriteProfiles() {
   const allFavs = (profiles || []).filter((p) => p.favorite && (!state.activeGroup || groupOf(p) === state.activeGroup));
   const favs = allFavs.slice(0, 8);
   strip.replaceChildren(...favs.map((p) => {
+    const { color, initials } = avatarForProfile(p);
     const chip = document.createElement('button');
     chip.className = 'fav-chip';
-    chip.textContent = (p.profile || '?').slice(0, 1).toUpperCase();
-    chip.title = `New tab with ${p.profile}`;
+    chip.textContent = initials;
+    chip.title = `${p.profile} — Click: new tab · Shift+Click: new tab & Quick Login`;
     chip.dataset.profileId = p.id;
+    chip.style.setProperty('--avatar', color);
     if (p.color) chip.style.background = p.color;
     return chip;
   }));
@@ -3427,10 +3629,13 @@ function renderFavoriteProfiles() {
   }
   strip.hidden = favs.length === 0;
 }
-document.addEventListener('click', (event) => {
+document.addEventListener('click', async (event) => {
   const chip = event.target.closest('#fav-profiles .fav-chip');
-  if (!chip || !chip.dataset.profileId) return; // skip the "+N more" chip (it opens the picker itself)
-  command('newTab', undefined, { smart: false, profileId: chip.dataset.profileId });
+  if (!chip || !chip.dataset.profileId) return;
+  const newTabId = await window.fleet.invoke('newTab', undefined, { smart: false, profileId: chip.dataset.profileId });
+  if (event.shiftKey && newTabId) {
+    window.fleet.invoke('autoLogin', newTabId, 0);
+  }
 });
 
 // Bottom status strip — the ambient info users keep re-querying through tooltips and panels.
@@ -3440,30 +3645,33 @@ const sessionStartedAt = Date.now();
 function renderStatusStrip() {
   const strip = $('#status-strip');
   if (!strip) return;
-  if (state.mode !== 'browser') { strip.hidden = true; return; }
+  const wasHidden = strip.hidden;
+  if (state.mode !== 'browser') {
+    strip.hidden = true;
+    if (!wasHidden) reportInsets();
+    return;
+  }
   strip.hidden = false;
+  if (wasHidden) reportInsets();
   const tab = selectedTab();
   const mode = state.perTabProxies ? 'Per-tab proxies' : 'Shared session';
   const proxy = tab?.proxy
     ? `${tab.proxy}${tab.proxyKind && tab.proxyKind !== 'pinned' ? ` (${tab.proxyKind})` : ''}`
     : 'Direct';
-  // When any pool proxies are in cooldown, append "N cool" so the rep notices the pool is shrinking.
   const stats = state.poolStats;
-  const cooldownNote = stats && stats.cool > 0 ? ` · ${stats.cool} of ${stats.total} cooling` : '';
-  const profile = tab?.profileName || '—';
+  const cooldownNote = stats && stats.cool > 0 ? ` · ${stats.cool}/${stats.total} cooling` : '';
+  const profile = tab?.profileName || 'No account';
   strip.querySelector('.st-mode').innerHTML = `<strong>${mode}</strong>`;
-  strip.querySelector('.st-proxy').innerHTML = `🌐 ${escapeHTML(proxy)}${escapeHTML(cooldownNote)}`;
-  strip.querySelector('.st-profile').innerHTML = `👤 ${escapeHTML(profile)}`;
+  strip.querySelector('.st-proxy').innerHTML = `${escapeHTML(proxy)}${escapeHTML(cooldownNote)}`;
+  strip.querySelector('.st-profile').innerHTML = escapeHTML(profile);
   const attn = state.tabs.filter((t) => t.attention).length;
-  const attnText = attn > 0 ? ` · ⚡ ${attn} need you` : '';
-  // When any extras are multi-selected, surface the bulk-target count so the user sees how many
-  // tabs the next ⌘1/⌘2/⌘3 will act on (always includes the currently focused tab).
+  const attnText = attn > 0 ? ` · ${attn} alert` : '';
   const bulkCount = selectedTabIds().length;
-  const selectedText = multi.size > 0 ? ` · ✓ ${bulkCount} selected` : '';
-  strip.querySelector('.st-tabs').innerHTML = `🪟 ${state.tabs.length} tab${state.tabs.length === 1 ? '' : 's'}${escapeHTML(attnText)}${escapeHTML(selectedText)}`;
+  const selectedText = multi.size > 0 ? ` · ${bulkCount} selected` : '';
+  strip.querySelector('.st-tabs').innerHTML = `${state.tabs.length} tab${state.tabs.length === 1 ? '' : 's'}${escapeHTML(attnText)}${escapeHTML(selectedText)}`;
   const mins = Math.floor((Date.now() - sessionStartedAt) / 60000);
-  const label = mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)}h ${mins % 60}m`;
-  strip.querySelector('.st-timer').innerHTML = `⏱ ${label}`;
+  const label = mins < 60 ? `${mins}m` : `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  strip.querySelector('.st-timer').innerHTML = label;
 }
 function escapeHTML(s) { return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
 // Keep the uptime fresh even when no state updates fire.
@@ -3654,12 +3862,29 @@ window.fleet.onBulkShortcut(runBulkShortcut);
 
 // Main process asks us to prompt for a watch pattern (text or /regex/). Simple prompt() is enough
 // here — the input is non-sensitive and this stays out of the way.
-window.fleet.onPromptWatch?.(({ tabId, current }) => {
-  const value = window.prompt('Watch this tab for a URL pattern (substring or /regex/):', current || '');
-  if (value === null) return; // cancelled
+window.fleet.onPromptWatch?.(async ({ tabId, current }) => {
+  const value = await askInput({
+    title: 'Watch tab for URL',
+    text: 'Alert when this tab reaches a URL matching this substring or /regex/. Leave empty to clear.',
+    value: current || '',
+    placeholder: 'e.g. checkout or /queue|cart/i',
+    yes: 'Save watch',
+  });
+  if (value === null) return;
   command('setWatchPattern', tabId, value);
   if (value.trim()) showNotice(`Watching tab for "${value.trim()}"`);
   else showNotice('Watch cleared.');
+});
+
+window.fleet.onPromptGroupRename?.(async ({ id, name }) => {
+  const next = await askInput({
+    title: 'Rename tab group',
+    text: 'Enter a short name for this tab group.',
+    value: name || '',
+    placeholder: 'Group name',
+    yes: 'Rename',
+  });
+  if (next && next.trim()) command('renameGroup', undefined, { id, name: next.trim() });
 });
 
 // Click an attention-flagged tab to acknowledge and clear the flag.
@@ -3728,34 +3953,127 @@ const paletteInput = $('#palette-input');
 const paletteList = $('#palette-list');
 let paletteFiltered = [];
 let paletteIndex = 0;
-function openPalette() {
-  if (state.mode !== 'browser' || state.tabs.length === 0) return;
-  paletteInput.value = '';
-  paletteFiltered = state.tabs.slice();
-  paletteIndex = Math.max(0, state.tabs.findIndex((t) => t.id === state.selectedId));
+
+function paletteCommands() {
+  return [
+    { kind: 'cmd', id: 'quick-login', title: 'Quick login current tab', meta: '⌘1', run: () => runAutoLogin(state.selectedId) },
+    { kind: 'cmd', id: 'quick-login-all', title: 'Quick login all open account tabs', meta: 'Bulk', run: () => $('#profile-login-all')?.click() },
+    { kind: 'cmd', id: 'clean-tab', title: 'New clean tab (next unused account)', meta: '⌘⇧N', run: () => command('openCleanTab') },
+    { kind: 'cmd', id: 'clone-next', title: 'Open current page in next unused account', meta: 'Account', run: () => command('cloneIntoNextProfile') },
+    { kind: 'cmd', id: 'autofill', title: 'Autofill + submit current form', meta: '⌘⇧Enter', run: () => runFillNext() },
+    { kind: 'cmd', id: 'burn', title: 'Switch current tab to a new IP', meta: '⌘B', run: () => command('burn') },
+    { kind: 'cmd', id: 'close-dupes', title: 'Close duplicate tabs', meta: 'Cleanup', run: () => command('closeDuplicateTabs') },
+    { kind: 'cmd', id: 'copy-urls', title: 'Copy all open tab URLs', meta: 'Clipboard', run: () => command('copyAllTabUrls') },
+    { kind: 'cmd', id: 'health', title: 'Check all account logins', meta: 'Health', run: () => $('#profile-check-health')?.click() },
+    { kind: 'cmd', id: 'orders', title: 'Open Orders', meta: '⌘⇧U', run: () => openOrders() },
+    { kind: 'cmd', id: 'settings', title: 'Open Settings', meta: '⌘,', run: () => openSettings() },
+    { kind: 'cmd', id: 'shortcuts', title: 'Keyboard shortcuts', meta: '?', run: () => openShortcutsSheet() },
+  ];
+}
+
+function buildPaletteItems(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.startsWith('>')) {
+    const q = trimmed.slice(1).trim().toLowerCase();
+    return paletteCommands().filter((c) => !q || `${c.title} ${c.meta}`.toLowerCase().includes(q));
+  }
+  if (trimmed.startsWith('@')) {
+    const q = trimmed.slice(1).trim().toLowerCase();
+    const openByProfile = new Map();
+    for (const t of state.tabs) if (t.profileId && !openByProfile.has(t.profileId)) openByProfile.set(t.profileId, t);
+    return activeProfiles()
+      .filter((p) => !q || `${p.profile} ${p.email ?? ''} ${p.site ?? ''}`.toLowerCase().includes(q))
+      .slice(0, 60)
+      .map((p) => {
+        const existingTab = openByProfile.get(p.id);
+        return {
+          kind: 'account',
+          profile: p,
+          tabId: existingTab?.id ?? null,
+          slot: existingTab?.slot ?? null,
+          title: p.profile,
+          meta: [existingTab ? `Tab ${existingTab.slot}` : 'Open new tab · Shift+Enter: Quick login', p.email].filter(Boolean).join(' · '),
+        };
+      });
+  }
+  const q = trimmed.toLowerCase();
+  const tabItems = state.tabs
+    .filter((t) => !q || `${t.title ?? ''} ${t.url ?? ''} ${t.profileName ?? ''} ${t.slot}`.toLowerCase().includes(q))
+    .map((t) => {
+      let host = '';
+      try { host = new URL(t.url).host; } catch {}
+      return {
+        kind: 'tab',
+        id: t.id,
+        slot: t.slot,
+        icon: favicons.get(t.id) || '',
+        title: t.title,
+        meta: [t.profileName, host].filter(Boolean).join(' · '),
+      };
+    });
+  if (!q) return tabItems;
+  const acctMatches = activeProfiles()
+    .filter((p) => `${p.profile} ${p.email ?? ''}`.toLowerCase().includes(q))
+    .slice(0, 5)
+    .map((p) => ({
+      kind: 'account',
+      profile: p,
+      tabId: state.tabs.find((t) => t.profileId === p.id)?.id ?? null,
+      title: p.profile,
+      meta: [p.email, 'Shift+Enter: Quick login'].filter(Boolean).join(' · '),
+    }));
+  const cmdMatches = paletteCommands()
+    .filter((c) => c.title.toLowerCase().includes(q))
+    .slice(0, 4);
+  return [...tabItems, ...acctMatches, ...cmdMatches];
+}
+
+function openPalette(prefix = '') {
+  if (state.mode !== 'browser') return;
+  paletteInput.value = prefix;
+  paletteIndex = prefix ? 0 : Math.max(0, state.tabs.findIndex((t) => t.id === state.selectedId));
   renderPalette();
   setModal('#palette', true);
   paletteInput.focus();
+  if (prefix) paletteInput.setSelectionRange(prefix.length, prefix.length);
 }
+
+function executePaletteItem(item, { quickLogin = false } = {}) {
+  if (!item) return;
+  setModal('#palette', false);
+  if (item.kind === 'tab') {
+    command('selectTab', item.id);
+    if (quickLogin) runAutoLogin(item.id);
+  } else if (item.kind === 'account') {
+    if (item.tabId) {
+      command('selectTab', item.tabId);
+      if (quickLogin) runAutoLogin(item.tabId);
+    } else {
+      window.fleet.invoke('newTab', undefined, { smart: false, profileId: item.profile.id, select: true }).then((newId) => {
+        if (quickLogin && newId) runAutoLogin(newId);
+      });
+    }
+  } else if (item.kind === 'cmd') {
+    item.run?.();
+  }
+}
+
 function renderPalette() {
-  const query = paletteInput.value.trim().toLowerCase();
-  paletteFiltered = state.tabs.filter((t) => {
-    if (!query) return true;
-    const hay = `${t.title ?? ''} ${t.url ?? ''} ${t.profileName ?? ''} ${t.slot}`.toLowerCase();
-    return hay.includes(query);
-  });
+  paletteFiltered = buildPaletteItems(paletteInput.value);
   if (paletteIndex >= paletteFiltered.length) paletteIndex = Math.max(0, paletteFiltered.length - 1);
-  paletteList.replaceChildren(...paletteFiltered.map((t, i) => {
+  paletteList.replaceChildren(...paletteFiltered.map((item, i) => {
     const li = document.createElement('li');
     li.setAttribute('role', 'option');
     li.setAttribute('aria-selected', String(i === paletteIndex));
-    li.dataset.id = t.id;
-    let host = '';
-    try { host = new URL(t.url).host; } catch {}
-    li.innerHTML = `<span class="slot">${t.slot}</span>` +
-      (favicons.get(t.id) ? `<img src="${escapeHTML(favicons.get(t.id))}" alt="">` : '') +
-      `<span>${escapeHTML(t.title)}</span>` +
-      `<span class="meta">${escapeHTML([t.profileName, host].filter(Boolean).join(' · '))}</span>`;
+    li.dataset.index = String(i);
+    if (item.kind === 'tab') li.dataset.id = item.id;
+    const badge = item.kind === 'tab'
+      ? `<span class="slot">${item.slot}</span>`
+      : `<span class="palette-badge">${item.kind === 'account' ? 'Acct' : 'Cmd'}</span>`;
+    li.innerHTML = badge +
+      (item.icon ? `<img src="${escapeHTML(item.icon)}" alt="">` : '') +
+      `<span>${escapeHTML(item.title)}</span>` +
+      `<span class="meta">${escapeHTML(item.meta || '')}</span>`;
     return li;
   }));
 }
@@ -3765,17 +4083,17 @@ paletteInput?.addEventListener('keydown', (event) => {
   if (event.key === 'ArrowDown') { event.preventDefault(); paletteIndex = Math.min(paletteFiltered.length - 1, paletteIndex + 1); renderPalette(); return; }
   if (event.key === 'ArrowUp')   { event.preventDefault(); paletteIndex = Math.max(0, paletteIndex - 1); renderPalette(); return; }
   if (event.key === 'Enter' && paletteFiltered[paletteIndex]) {
-    setModal('#palette', false);
-    command('selectTab', paletteFiltered[paletteIndex].id);
+    event.preventDefault();
+    executePaletteItem(paletteFiltered[paletteIndex], { quickLogin: event.shiftKey });
   }
 });
 paletteList?.addEventListener('click', (event) => {
   const li = event.target.closest('li');
   if (!li) return;
-  setModal('#palette', false);
-  command('selectTab', li.dataset.id);
+  const item = paletteFiltered[Number(li.dataset.index)];
+  executePaletteItem(item, { quickLogin: event.shiftKey });
 });
-window.fleet.onOpenPalette?.(openPalette);
+window.fleet.onOpenPalette?.(() => openPalette());
 
 window.addEventListener('keydown', (event) => {
   if (!(event.metaKey || event.ctrlKey)) return;
@@ -3799,89 +4117,14 @@ tabsEl.addEventListener('contextmenu', (event) => {
   const chip = event.target.closest('.group-chip');
   if (chip) {
     event.preventDefault();
-    openGroupMenu(chip.dataset.groupId, event);
+    command('groupMenu', undefined, chip.dataset.groupId);
     return;
   }
   const el = event.target.closest('.tab');
   if (!el) return;
   event.preventDefault();
-  // Pass the FULL selection (focused tab + multi extras) so bulk entries also appear when the
-  // right-clicked tab is the focused one. Previously bulk entries hid whenever `multi` didn't
-  // already include the right-clicked tab, which hurt the common "shift-click a range, right-
-  // click the focused tab" workflow.
   command('tabMenu', el.dataset.id, selectedTabIds());
 });
-
-// Group chip menu — a popover with Rename, a row of colour swatches, Collapse/Expand, Ungroup and
-// Close. Replaces the old free-text prompt() (type "rename <name>" / "color red"…), which was
-// undiscoverable and typo-prone.
-const GROUP_COLORS = {
-  red: '#e03131', orange: '#f76707', amber: '#f59f00', yellow: '#fcc419',
-  green: '#2f9e44', teal: '#0ca678', cyan: '#1098ad', sky: '#339af0',
-  blue: '#1c7ed6', indigo: '#4263eb', violet: '#7048e8', purple: '#ae3ec9',
-  pink: '#d6336c', brown: '#8d5524',
-};
-let groupMenuEl = null;
-function closeGroupMenu() { groupMenuEl?.remove(); groupMenuEl = null; }
-document.addEventListener('click', (event) => {
-  if (groupMenuEl && !event.target.closest('#__group-menu')) closeGroupMenu();
-});
-function openGroupMenu(groupId, event) {
-  const grp = (state.tabGroups || []).find((g) => g.id === groupId);
-  if (!grp) return;
-  closeGroupMenu();
-  const menu = document.createElement('div');
-  menu.id = '__group-menu';
-  menu.setAttribute('role', 'menu');
-  menu.setAttribute('aria-label', `Group ${grp.name}`);
-  menu.style.cssText = 'position:fixed;z-index:1000;min-width:180px;background:var(--panel-bg,#1b1f27);color:var(--text,#e8ecf1);border:1px solid var(--border,#333a46);border-radius:8px;padding:6px;box-shadow:0 12px 34px rgba(0,0,0,.45);font:13px -apple-system,system-ui,sans-serif';
-
-  const item = (label, onClick, danger = false) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.setAttribute('role', 'menuitem');
-    b.textContent = label;
-    b.style.cssText = `all:unset;display:block;box-sizing:border-box;width:100%;padding:6px 10px;border-radius:5px;cursor:pointer${danger ? ';color:#ff6b6b' : ''}`;
-    b.addEventListener('mouseenter', () => { b.style.background = 'rgba(255,255,255,.08)'; });
-    b.addEventListener('mouseleave', () => { b.style.background = 'transparent'; });
-    b.addEventListener('click', () => { closeGroupMenu(); onClick(); });
-    menu.append(b);
-  };
-
-  item('✏ Rename…', () => {
-    const name = prompt('Rename group', grp.name);
-    if (name && name.trim()) command('renameGroup', undefined, { id: grp.id, name: name.trim() });
-  });
-
-  const colors = document.createElement('div');
-  colors.setAttribute('role', 'group');
-  colors.setAttribute('aria-label', 'Group colour');
-  colors.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;padding:6px 10px';
-  for (const [name, hex] of Object.entries(GROUP_COLORS)) {
-    const sw = document.createElement('button');
-    sw.type = 'button';
-    sw.setAttribute('role', 'menuitemradio');
-    sw.setAttribute('aria-checked', String(grp.color === hex));
-    sw.setAttribute('aria-label', `Colour ${name}`);
-    sw.title = `Set colour ${name}`;
-    sw.style.cssText = `all:unset;width:16px;height:16px;border-radius:50%;cursor:pointer;background:${hex};box-shadow:${grp.color === hex ? '0 0 0 2px #fff' : 'none'}`;
-    sw.addEventListener('click', () => { closeGroupMenu(); command('setGroupColor', undefined, { id: grp.id, color: hex }); });
-    colors.append(sw);
-  }
-  menu.append(colors);
-
-  item(grp.collapsed ? '▸ Expand' : '▾ Collapse', () => command('toggleGroupCollapse', undefined, grp.id));
-  item('⤫ Ungroup', () => { for (const t of state.tabs) if (t.groupId === grp.id) command('ungroupTab', t.id); });
-  item('✕ Close all tabs', () => command('closeGroup', undefined, grp.id), true);
-
-  document.body.append(menu);
-  groupMenuEl = menu;
-  // Keep the menu inside the window.
-  const x = Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8);
-  const y = Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8);
-  menu.style.left = `${Math.max(8, x)}px`;
-  menu.style.top = `${Math.max(8, y)}px`;
-}
 
 $('#new-tab').addEventListener('click', (event) => {
   // Plain click → smart profile assignment picks the next free profile.
@@ -3977,16 +4220,32 @@ addressSuggest.addEventListener('mousedown', (event) => {
 });
 
 let addressSubmitBroadcast = false;
+let addressSubmitNewTab = false;
 address.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && event.shiftKey) addressSubmitBroadcast = true;
+  if (event.key === 'Enter' && event.altKey) addressSubmitNewTab = true;
+});
+address.addEventListener('paste', (event) => {
+  const text = event.clipboardData?.getData('text/plain') ?? '';
+  if (!text.includes('\n')) return;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^https?:\/\//i.test(l));
+  if (lines.length < 2) return;
+  event.preventDefault();
+  rememberURLs(lines);
+  hideSuggest();
+  command('openURLs', undefined, lines);
+  address.blur();
 });
 $('#address-form').addEventListener('submit', (event) => {
   event.preventDefault();
   const chosen = suggestIndex >= 0 && suggestItems[suggestIndex] ? suggestItems[suggestIndex].url : address.value;
   rememberURL(chosen);
   hideSuggest();
-  if (addressSubmitBroadcast) {
-    // Shift+Enter: send the URL to every selected tab (or just this tab if nothing's multi-selected).
+  if (addressSubmitNewTab) {
+    addressSubmitNewTab = false;
+    addressSubmitBroadcast = false;
+    command('openCleanTab', undefined, { url: chosen });
+  } else if (addressSubmitBroadcast) {
     const ids = selectedTabIds();
     for (const id of ids) command('navigate', id, chosen);
     showNotice(ids.length > 1 ? `Navigated ${ids.length} tabs to ${chosen}` : `Navigated to ${chosen}`);
@@ -4016,16 +4275,20 @@ address.addEventListener('keydown', (event) => {
   }
 });
 
-// Tab views sit below the chrome and left of the panel, so main needs both whenever they change.
 function reportInsets() {
+  const strip = $('#status-strip');
+  const bottom = strip && !strip.hidden ? Math.ceil(strip.getBoundingClientRect().height) : 0;
   window.fleet.setInsets({
     top: Math.ceil($('#chrome').getBoundingClientRect().height),
+    bottom,
     left: panel.hidden ? 0 : PANEL_WIDTH,
     right: 0,
   });
   panel.style.top = `${Math.ceil($('#chrome').getBoundingClientRect().height)}px`;
+  panel.style.bottom = `${bottom}px`;
 }
 new ResizeObserver(reportInsets).observe($('#chrome'));
+if ($('#status-strip')) new ResizeObserver(reportInsets).observe($('#status-strip'));
 
 window.fleet.onState((next) => {
   // Learn from where the user has actually been: any URL in the current state that isn't already

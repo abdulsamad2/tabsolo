@@ -140,6 +140,7 @@ function seatMapServer() {
   return https.createServer({ key: fs.readFileSync(path.join(dir, 'key.pem')), cert: fs.readFileSync(path.join(dir, 'cert.pem')) }, (req, res) => {
     if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(SEAT_FACETS);
     if (req.url === '/never') return; // left hanging on purpose
+    if (req.url === '/order/storage-frame') return res.writeHead(200, { 'content-type': 'text/html' }).end('<script>navigator.storage.estimate().then((e) => parent.postMessage(e.quota - e.usage, "*"))</script>');
     if (req.url.includes('/availability')) return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from([1, 2, 3]));
     res.writeHead(200, { 'content-type': 'text/html' }).end(SEAT_MAP);
   });
@@ -544,13 +545,40 @@ app.whenReady().then(async () => {
       if (exceptionDetails) throw new Error(result.description || exceptionDetails.text);
       return result.value;
     });
-    // Every page and its workers say plain Chromium (never Google Chrome) with a clean user agent (no "Electron").
+    // Every page and its workers say Google Chrome with a clean user agent (no "Electron"), and read as
+    // US English whatever this computer is set to. The worker answers from its first statement, and it
+    // starts from a blob: URL, which is the one that read the computer's languages before it was held.
+    const identity = `({ brands: navigator.userAgentData.brands.map((b) => b.brand), languages: navigator.languages.join(), language: navigator.language, locale: Intl.DateTimeFormat().resolvedOptions().locale })`;
     results.identity = await waitFor(() => seatPage(`new Promise((done, reject) => {
-      const w = new Worker(URL.createObjectURL(new Blob(['postMessage(navigator.userAgentData.brands.map((b) => b.brand))'], { type: 'text/javascript' })));
+      const w = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(`postMessage(${identity})`)}], { type: 'text/javascript' })));
       w.onerror = (e) => reject(new Error(e.message));
-      w.onmessage = (e) => { w.terminate(); done({ page: navigator.userAgentData.brands.map((b) => b.brand), worker: e.data, ua: navigator.userAgent }); };
+      w.onmessage = (e) => { w.terminate(); done({ page: ${identity}, worker: e.data, ua: navigator.userAgent }); };
     })`), 'the page identity');
-    assert.ok(results.identity.page.includes('Chromium') && !results.identity.page.includes('Google Chrome') && results.identity.worker.includes('Chromium') && !results.identity.worker.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
+    assert.ok(results.identity.page.brands.includes('Google Chrome') && !/Electron/.test(results.identity.ua), JSON.stringify(results.identity));
+    assert.deepEqual(results.identity.worker, results.identity.page, 'a worker reads what its page reads');
+    assert.deepEqual({ ...results.identity.page, brands: null }, { brands: null, languages: 'en-US,en', language: 'en-US', locale: 'en-US' });
+    assert.deepEqual([...new Set(requests.map((r) => r.language))], ['en-US,en;q=0.9'], 'every request names the same languages');
+    // What Ticketmaster's bot check reads answers as in Chrome (traced on the real page 2026-12-13): storage is
+    // "what the site uses + 10 GiB" in the page and in another site's frame, not this computer's free disk
+    // space; nothing is kept for good unasked; the device list names no speaker; what Chrome allows or
+    // refuses by itself reads the same, and what it would ask about is refused.
+    results.chromeFace = await seatPage(`(async () => {
+      const otherSite = new Promise((done) => addEventListener('message', (e) => done(e.data), { once: true }));
+      const frame = document.createElement('iframe');
+      frame.src = 'https://collector.e2e-other.example/order/storage-frame';
+      document.body.append(frame);
+      const estimate = await navigator.storage.estimate();
+      const states = {};
+      for (const name of ['background-sync', 'periodic-background-sync', 'clipboard-read', 'persistent-storage', 'local-network-access', 'notifications']) states[name] = (await navigator.permissions.query({ name })).state;
+      return {
+        page: estimate.quota - estimate.usage, otherSite: await otherSite, persisted: await navigator.storage.persisted(),
+        namedDevices: (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.label || d.deviceId).length, states,
+      };
+    })()`);
+    assert.deepEqual(results.chromeFace, {
+      page: 10 * 2 ** 30, otherSite: 10 * 2 ** 30, persisted: false, namedDevices: 0,
+      states: { 'background-sync': 'granted', 'periodic-background-sync': 'denied', 'clipboard-read': 'denied', 'persistent-storage': 'denied', 'local-network-access': 'denied', notifications: 'denied' },
+    });
     const seatColours = () => seatPage(`Object.fromEntries([...document.querySelectorAll('circle, path')].map((el) => [el.dataset.id ?? el.dataset.sectionId, [el.dataset.tsPrice || '', getComputedStyle(el).fill]]))`);
     results.seats = await waitFor(async () => { const seen = await seatColours(); return seen.STD[0] && seen; }, 'seats coloured by price');
     const green = ['#0b6b34', 'rgb(11, 107, 52)'];
@@ -1062,10 +1090,9 @@ app.whenReady().then(async () => {
       const v = pageViews().find((view) => view.getVisible())?.webContents;
       return v && !v.isLoading() && v.getURL().endsWith('/signin') && v;
     }, 'sign-in page');
-    // A sign-in page is not inspected, yet it is on its proxy's clock too, and the panel knows it is.
-    assert.equal(signin.debugger.isAttached(), false, 'a sign-in page has no page debugger');
+    // A sign-in page is a page like any other: same identity and proxy clock, through the same debugger.
+    assert.equal(signin.debugger.isAttached(), true, 'a sign-in page keeps the page debugger');
     assert.equal(await signin.executeJavaScript('Intl.DateTimeFormat().resolvedOptions().timeZone'), deltaZone, 'a sign-in page follows the proxy clock');
-    await new Promise((resolve) => setTimeout(resolve, 300)); // past the re-apply that follows the debugger leaving
     assert.equal(await ui(`Boolean(document.querySelector('#profile-details .pd-warning'))`), false, 'no clock warning on a sign-in page');
     results.fillNext = await ui(`window.fleet.invoke('autofillSubmit', undefined, 0)`);
     assert.equal(results.fillNext.submitted, 'Continue', JSON.stringify(results.fillNext));
@@ -1103,7 +1130,7 @@ app.whenReady().then(async () => {
       return [...ctx.getImageData(0, 0, 4, 4).data];
     })()`;
     const redPixels = Array.from({ length: 16 }, () => [255, 0, 0, 255]).flat();
-    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, 'existing API modifications remain the default');
+    assert.notDeepEqual(await signin.executeJavaScript(nativePixels), redPixels, `existing API modifications remain the default: ${await signin.executeJavaScript(`JSON.stringify([location.href, typeof window.chrome.csi, Function.prototype.toString.call(CanvasRenderingContext2D.prototype.fillRect), navigator.languages])`)}`);
     const cookieBeforeNative = await signin.executeJavaScript('document.cookie');
     const proxyBeforeNative = requests.at(-1).user;
     await ui(`document.querySelector('#settings-open').click()`);
@@ -1120,6 +1147,18 @@ app.whenReady().then(async () => {
       const buffer = new AudioBuffer({ length: 128, sampleRate: 44100 });
       return [...buffer.getChannelData(0)].every((sample) => sample === 0);
     })()`), true, 'audio buffers stay unmodified');
+    // window.chrome has Chrome's members, made by the engine, with no page function replaced.
+    results.chromeBridge = await signin.executeJavaScript(`(() => {
+      let toStringIsNative = false;
+      try { Object.setPrototypeOf(Function.prototype.toString, Object.create(Function.prototype.toString)); } catch { toStringIsNative = true; }
+      return { chrome: Object.keys(chrome).join(), csi: Function.prototype.toString.call(chrome.csi), app: Object.keys(chrome.app).join(),
+        startE: chrome.csi().startE - Math.round(performance.timeOrigin), protocol: chrome.loadTimes().connectionInfo, toStringIsNative };
+    })()`);
+    assert.deepEqual(results.chromeBridge, {
+      chrome: 'loadTimes,csi,app', csi: 'function () { [native code] }', app: 'isInstalled,getDetails,getIsInstalled,installState,runningState,InstallState,RunningState',
+      startE: 0, protocol: results.chromeBridge.protocol, toStringIsNative: true,
+    });
+    assert.match(results.chromeBridge.protocol, /^(h2|http\/1\.1)$/, 'chrome.loadTimes() names the protocol the page came over');
     assert.equal(await signin.executeJavaScript('document.cookie'), cookieBeforeNative, 'reload keeps login cookies');
     assert.equal(requests.at(-1).user, proxyBeforeNative, 'reload keeps the proxy');
     assert.deepEqual(await signin.executeJavaScript(`new Promise((resolve) => {
@@ -1190,6 +1229,30 @@ app.whenReady().then(async () => {
     assert.ok(afterReset.every((r) => r.cookie === null), `no cookie survives the clear: ${JSON.stringify(afterReset)}`);
     assert.ok(afterReset.some((r) => !usersBeforeReset.has(r.user)), `cleared tab got a fresh IP: ${JSON.stringify(afterReset.map((r) => r.user))}`);
     results.resetNotice = await ui(`document.querySelector('#notice').textContent`);
+
+    // Enterprise UI layout: bottom status strip is never covered by the page view, and notices never bounce #chrome.
+    const stripHeight = await ui(`Math.ceil(document.querySelector('#status-strip').getBoundingClientRect().height)`);
+    assert.ok(stripHeight >= 24, `status strip visible (${stripHeight}px)`);
+    const [, contentHeight] = win.getContentSize();
+    const activeViewBounds = pageViews().find((v) => v.getVisible()).getBounds();
+    assert.ok(activeViewBounds.y + activeViewBounds.height <= contentHeight - stripHeight + 1, 'page view stops above status strip');
+    assert.equal(await ui(`Boolean(document.querySelector('#status-strip #notice'))`), true, 'notice toast lives inside bottom status strip');
+    const chromeBeforeNotice = await ui(`document.querySelector('#chrome').getBoundingClientRect().height`);
+    await ui(`showNotice('Testing zero layout shift')`);
+    const chromeDuringNotice = await ui(`document.querySelector('#chrome').getBoundingClientRect().height`);
+    assert.equal(chromeDuringNotice, chromeBeforeNotice, 'showing a notice does not shift page layout');
+
+    // Quick Login + @account / >command palette + askInput modal.
+    assert.equal(await ui(`Boolean(document.querySelector('#quick-login-btn'))`), true, 'Quick login button in toolbar');
+    await ui(`openPalette('@')`);
+    assert.equal(await ui(`!document.querySelector('#palette').hidden && document.querySelectorAll('#palette-list li').length > 0`), true, '@account mode lists accounts');
+    await ui(`document.querySelector('#palette-input').value = '>quick'; document.querySelector('#palette-input').dispatchEvent(new Event('input'))`);
+    assert.equal(await ui(`document.querySelectorAll('#palette-list li').length >= 1`), true, '>command mode filters commands');
+    await ui(`setModal('#palette', false)`);
+    const inputPromise = ui(`askInput({ title: 'Test input', value: 'sec-101', yes: 'Apply' })`);
+    await waitFor(() => ui(`!document.querySelector('#confirm-order-sheet').hidden && !document.querySelector('#confirm-order-input').hidden`), 'askInput modal open');
+    await ui(`document.querySelector('#confirm-order-input').value = 'sec-202'; document.querySelector('#confirm-order-yes').click()`);
+    assert.equal(await inputPromise, 'sec-202', 'askInput resolves entered text');
 
     console.log(JSON.stringify({ ok: true, ...results }, null, 2));
     app.exit(0);

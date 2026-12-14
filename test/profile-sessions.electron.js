@@ -3,7 +3,7 @@
 // Profile session check, run by test/run-electron-tests.js in two phases against the same data folder:
 // phase 1 checks cookie isolation between profiles, phase 2 checks that a profile's cookies survive a restart.
 
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, dialog } = require('electron');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const phase = process.env.PROFILE_SESSIONS_PHASE ?? '1';
+dialog.showMessageBox = async () => ({ response: 1 }); // no one is here to answer "restore your tabs?"
 const userData = process.env.PROFILE_SESSIONS_DATA ?? fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-profiles-'));
 app.setPath('userData', userData);
 
@@ -83,8 +84,10 @@ app.whenReady().then(async () => {
     while (!(win = BrowserWindow.getAllWindows()[0])) await sleep(100);
     await waitFor(() => !win.webContents.isLoading() && win.webContents.getURL(), 'launcher');
     const ui = (code) => win.webContents.executeJavaScript(code);
+    await waitFor(() => ui(`document.querySelector('#boot')?.hidden === true`), 'launcher ready');
     await ui(`document.querySelector('#launch-form button[type=submit]').click()`);
     await waitFor(() => new Set(requests.map((r) => r.user)).size >= 3, 'three tabs loaded');
+    await waitFor(() => ui(`document.querySelectorAll('.tab').length === 3`), 'three tab elements');
 
     const port = proxy.address().port;
     if (phase === '1') {

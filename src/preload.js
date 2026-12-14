@@ -72,6 +72,7 @@ contextBridge.exposeInMainWorld('fleet', {
   onOpenPalette: (listener) => ipcRenderer.on('open-palette', () => listener()),
   recentNotices: () => ipcRenderer.invoke('notices:recent'),
   onPromptWatch: (listener) => ipcRenderer.on('prompt-watch', (_event, info) => listener(info)),
+  onPromptGroupRename: (listener) => ipcRenderer.on('prompt-group-rename', (_event, info) => listener(info)),
   getShortcuts: () => ipcRenderer.invoke('shortcuts:get'),
   setShortcut: (id, accelerator) => ipcRenderer.invoke('shortcuts:set', { id, accelerator }),
   resetShortcuts: () => ipcRenderer.invoke('shortcuts:reset'),

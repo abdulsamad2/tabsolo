@@ -21,7 +21,7 @@ without logging out, and keep each profile's session exactly where you left it.
 | **New IP** | On a profile tab, moves the session to a fresh IP and keeps you signed in. On a plain tab, starts a clean session on the next IP and reloads the same page. **New IPs: all** does every tab at once. |
 | **Proxy ↔ local IP** | Switch a tab between your own connection and a proxy without reloading or losing its session. You can also launch every tab on your local IP and switch to a proxy only when needed. |
 | **Regions** | Tag proxies with a region (`us`, `ca`, `gb`…) or use a gateway with `{country}`, then pick a region per tab. |
-| **Profiles** | A saved profile owns a persistent session and keeps a proxy from your start-screen pool pinned to it, so its IP stays the same. Its cookies and logins survive restarts, and every tab you open with it shares them. **🧹 Clear all** wipes every tab and account session (deleted from disk), gives each a new IP and opens the home page. |
+| **Profiles** | A saved profile owns a persistent session and keeps a proxy from your start-screen pool pinned to it, so its IP stays the same. Its cookies and logins survive restarts, and every tab you open with it shares them. **⋯ → Clear Every Session & Cookie** wipes every tab and account session (deleted from disk), gives each a new IP and opens the home page. |
 | **Duplicate tab** | The same page in a brand-new session, or in the same profile's session for profile tabs. |
 | **Pop-ups stay put** | Windows a site opens (sign-in, payment) stay in the opening tab's session and IP. |
 | **Private by default** | Plain tab sessions live in memory and disappear when you quit. |
@@ -56,10 +56,19 @@ restarts and disables injected page API modifications (including canvas, audio a
 overrides) in all tabs and frames. Cookies, session isolation, proxies and clipboard support are
 preserved; browser identity and proxy-clock settings are unchanged. It is off by default.
 
-Sign-in pages (for example `auth.ticketmaster.com`, `identity.ticketmaster.com`, and a site's
-`/login` path) are not inspected. The page debugger, seat-price network capture and proxy-clock
-override are detached while that document is open, and come back after the tab leaves it. A
-login form that never gets past its spinner is usually that inspection, not a bad field.
+Sign-in pages get the same browser identity (Google Chrome) and proxy clock as every other page;
+nothing is patched in their JavaScript.
+
+Every tab reads as Google Chrome in US English (`en-US, en`), whatever language this computer
+is set to: the page, its iframes, its workers and the `Accept-Language` header all say the same.
+
+What a site's bot check reads of the engine answers as in Chrome, without replacing any page function:
+a site is told its storage is "what it has stored + 10 GiB" (Chrome's answer since version 148) instead
+of this computer's free disk space; what a new Chrome profile would ask about is refused (camera,
+microphone, location, notifications, MIDI, clipboard reading, fonts, local network, keeping storage for
+good) and what it allows by itself is allowed (background sync, clipboard writing, sensors); the device
+list names no speaker; and with Native page APIs on, `window.chrome` has Chrome's `loadTimes`, `csi`
+and `app`, made by the engine itself.
 
 This is not an anti-bot bypass and cannot guarantee that Ticketmaster or another site accepts
 an embedded browser. Complete any human-verification challenge yourself. If login still fails,
@@ -70,8 +79,8 @@ Browser identity updates are scoped to cross-origin frames and never pause targe
 Frame identity and clock updates are best-effort after attachment, rather than blocking page
 loading. New tabs also load when proxy-clock matching is disabled.
 Sign-in popups adopt Chromium's existing page instead of creating a replacement, preserving
-their opener connection, session and proxy. Identity and clock settings are applied after the
-popup leaves the sign-in page, not while the form is open.
+their opener connection, session and proxy, and get identity and clock settings once their first
+page has loaded.
 
 ## Install
 

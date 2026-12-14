@@ -129,14 +129,14 @@
           <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
         </button>
         <form id="address-form">
-          <input id="address" type="text" autocomplete="off" spellcheck="false" placeholder="Search or enter a website address">
+          <input id="address" type="text" autocomplete="off" spellcheck="false" placeholder="Search or enter a website address · Shift+Enter selected · Alt+Enter new tab">
           <ul id="address-suggest" class="address-suggest" hidden role="listbox"></ul>
         </form>
         <select id="region" title="Region for this tab" aria-label="Region" hidden></select>
         <button id="proxy-toggle" data-cmd="toggleProxy" class="proxy-pill" title="Switch this tab between your local internet and a proxy"></button>
         <button data-cmd="burn" class="burn" title="Switch this tab to a new IP address (keeps you signed in)">New IP</button>
-        <button id="clear-tab-btn" class="burn reset" title="Clear this tab's cookies, cache and saved logins, give it a new IP from the pool, and reload">🧹 Clear tab</button>
-        <button id="clear-all-btn" class="burn reset" type="button" title="Delete cookies, site storage, cache and saved logins for every account, every tab, and the Google Sheets sign-in">Clear all</button>
+        <button id="clear-tab-btn" class="burn reset" title="Clear this tab's cookies, cache and saved logins, give it a new IP from the pool, and reload">Clear tab</button>
+        <button id="quick-login-btn" class="quick-login-btn" type="button" title="Quick Login: sign in with this tab's account (⌘1 on selected tabs)">Quick login</button>
         <button id="group-badge" class="group-badge" hidden title="The group of accounts for this session. It's locked until TabSolo restarts.">
           <span class="group-dot" aria-hidden="true"></span><span class="group-badge-name"></span><span class="group-lock" aria-hidden="true">🔒</span>
         </button>
@@ -149,7 +149,6 @@
         <button id="settings-open" class="icon settings-btn" title="Settings — updates, notifications, theme (Ctrl/⌘ ,)" aria-label="Settings">⚙</button>
         <button id="more-menu-btn" class="icon" title="More actions" aria-label="More actions" aria-haspopup="menu">⋯</button>
       </div>
-      <div id="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
       <div id="order-ack" role="alert" hidden>
         <span class="ack-bell" aria-hidden="true">🔔</span><strong id="order-ack-text"></strong>
         <span id="order-ack-events"></span>
@@ -211,6 +210,8 @@
           <button id="profile-sheet">Import Google Sheet…</button>
           <button id="profile-export" title="Save every profile to a CSV file (secrets are stripped)">Export CSV…</button>
           <button id="profile-bulk-open">Assign to several tabs…</button>
+          <button id="profile-login-all">Quick login all open tabs</button>
+          <button id="profile-check-health">Check account logins</button>
           <hr>
           <button id="help-btn">Keyboard shortcuts</button>
           <hr>
@@ -376,8 +377,9 @@
       <span class="st-item st-profile" title="Current tab's profile"></span>
       <span class="st-sep">·</span>
       <span class="st-item st-tabs" title="Open tabs"></span>
+      <div id="notice" class="st-notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
       <span class="st-item st-timer" title="Session uptime"></span>
-      <button id="st-history-btn" class="st-history-btn" title="Recent messages">🕘</button>
+      <button id="st-history-btn" class="st-history-btn" title="Recent messages">History</button>
     </footer>
     <div id="history-popover" class="history-popover" hidden>
       <header><strong>Recent messages</strong><button class="icon" id="history-close" aria-label="Close">×</button></header>
@@ -438,7 +440,7 @@
 
   <div id="palette" class="modal" role="dialog" aria-labelledby="palette-title" hidden>
     <div class="palette-card">
-      <input id="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="Jump to a tab — type title, host, or profile" aria-labelledby="palette-title">
+      <input id="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="Jump to tab · @account to open or sign in · >command to run action" aria-labelledby="palette-title">
       <h2 id="palette-title" class="sr-only">Jump to tab</h2>
       <ul id="palette-list" role="listbox"></ul>
     </div>
@@ -588,6 +590,7 @@
       <header class="orders-head">
         <h2 id="orders-title" title="Invoiced and problem orders, newest first. Confirmed orders leave this list. Click a row to open it.">Orders</h2>
         <div id="orders-filter" class="orders-filter" role="tablist" aria-label="Show"></div>
+        <input id="orders-search" type="search" autocomplete="off" spellcheck="false" placeholder="Filter event, section, order #, email… (/)" aria-label="Filter orders">
         <span class="spacer"></span>
         <span id="orders-buytime" class="hint"></span>
         <span id="orders-live" role="status"></span>
@@ -619,6 +622,7 @@
       <h2 id="confirm-order-title">Confirm order?</h2>
       <dl id="confirm-order-facts" class="confirm-facts"></dl>
       <p id="confirm-order-text"></p>
+      <input id="confirm-order-input" class="confirm-input" type="text" autocomplete="off" spellcheck="false" hidden>
       <footer>
         <button id="confirm-order-cancel" type="button">Cancel</button>
         <button id="confirm-order-yes" type="button" class="confirm-yes">Confirm order</button>
