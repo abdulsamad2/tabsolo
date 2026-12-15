@@ -25,6 +25,9 @@ const ACTIONS = [
   { id: 'forward',      group: 'Navigation', label: 'Forward',              accelerator: process.platform === 'darwin' ? 'Cmd+]' : 'Alt+Right', scope: 'menu' },
   { id: 'nextTab',      group: 'Navigation', label: 'Next tab',             accelerator: 'Ctrl+Tab',                scope: 'menu' },
   { id: 'previousTab',  group: 'Navigation', label: 'Previous tab',         accelerator: 'Ctrl+Shift+Tab',          scope: 'menu' },
+  { id: 'zoomIn',       group: 'Navigation', label: 'Zoom in',              accelerator: 'CmdOrCtrl+Plus',          scope: 'menu' },
+  { id: 'zoomOut',      group: 'Navigation', label: 'Zoom out',             accelerator: 'CmdOrCtrl+-',             scope: 'menu' },
+  { id: 'zoomReset',    group: 'Navigation', label: 'Zoom back to 100%',    accelerator: 'CmdOrCtrl+0',             scope: 'menu' },
   { id: 'jumpSlot',     group: 'Navigation', label: 'Jump to tab 1–9',      accelerator: 'CmdOrCtrl+Shift+1…9 / Alt+1…9', scope: 'both' },
 
   // Multi-tab ----------------------------------------------------------------------------------

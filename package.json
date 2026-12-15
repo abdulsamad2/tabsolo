@@ -1,14 +1,14 @@
 {
   "name": "tabsolo",
   "productName": "TabSolo",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "description": "Multi-session browser with a separate session and proxy per tab.",
   "main": "src/main.js",
   "private": true,
   "scripts": {
     "start": "node scripts/start.js",
     "test": "node --test test/*.test.js",
-    "build:icon": "node scripts/build-icon.js",
+    "build:icon": "node scripts/engine-lock.js && node scripts/build-icon.js",
     "dist:mac": "npm run build:icon && electron-builder --mac",
     "dist:win": "npm run build:icon && electron-builder --win",
     "dist": "npm run build:icon && electron-builder --mac --win",

@@ -518,6 +518,13 @@ label > input, label > select, label > textarea { color: var(--text); font-size:
   100% { background-position: 140% 0; }
 }
 
+#status-strip .st-zoom { display: inline-flex; align-items: center; margin-left: 6px; }
+#status-strip .st-zoom button {
+  height: 20px; min-width: 22px; padding: 0 4px;
+  border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px;
+}
+#status-strip .st-zoom button:hover { background: var(--surface-2); color: var(--text); }
+#status-strip .st-zoom .st-zoom-level { min-width: 42px; font-size: 11px; font-variant-numeric: tabular-nums; }
 /* Recent messages popover anchored to the status strip's history button. */
 #status-strip .st-history-btn {
   margin-left: 6px; padding: 2px 6px;
@@ -541,7 +548,7 @@ label > input, label > select, label > textarea { color: var(--text); font-size:
 .history-popover li.empty { color: var(--muted); font-style: italic; }
 .tab .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .tab .profile-tag {
-  flex: 0 0 auto; max-width: 78px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 0 1 auto; min-width: 0; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 600;
   background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
 }
@@ -721,9 +728,6 @@ button.link:hover:not(:disabled) { background: var(--accent-soft); color: var(--
 
 /* ---------- Profiles ---------- */
 
-/* Profile tag is kept in the panel, not on the tab chrome, to avoid visual clutter. */
-.tab .profile-tag { display: none; }
-
 /* Profile section rhythm. */
 #profile-section { gap: 12px; }
 #profile-section .section-head { align-items: baseline; }
@@ -768,7 +772,7 @@ button.danger:hover:not(:disabled) { background: var(--error-bg); border-color: 
   background: var(--surface-2); padding: 1px 7px; border-radius: 999px;
   font-weight: 500;
 }
-.picker-caret { color: var(--subtle); font-size: 10px; margin-left: -4px; }
+.picker-caret { flex: none; width: 14px; height: 14px; background: var(--subtle); mask: url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat; }
 
 #profile-picker-menu {
   position: absolute; top: calc(100% + 6px); left: 0; right: 0;
@@ -798,28 +802,20 @@ button.danger:hover:not(:disabled) { background: var(--error-bg); border-color: 
 }
 #profile-results li:hover:not(.active):not(.selected):not(.hint) { background: var(--surface-2); }
 #profile-results li.active { background: color-mix(in srgb, var(--accent) 10%, transparent); }
-#profile-results li.in-use { box-shadow: inset 3px 0 0 var(--accent); }
+#profile-results li.in-use { box-shadow: inset 3px 0 0 var(--burn); }
 #profile-results li.selected { background: var(--accent-soft); outline: 1.5px solid var(--accent); outline-offset: -1.5px; }
 #profile-results li.kb-focus:not(.selected) { background: var(--surface-2); outline: 1.5px solid var(--border-strong); outline-offset: -1.5px; }
 #profile-results li.hint { display: block; color: var(--muted); font-size: 12px; padding: 24px 16px; text-align: center; cursor: default; }
 
-.in-use-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: 6px;
-  padding: 1px 8px 1px 6px;
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-radius: 999px;
-  vertical-align: middle;
-}
-.in-use-tag::before {
-  content: ""; width: 6px; height: 6px; border-radius: 50%;
-  background: var(--accent);
-}
+/* Free or not, said on every account: green only ever means free. */
+.account-status { flex: none; padding: 1px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap; background: var(--surface-3); color: var(--text); }
+.account-status.s-free { background: color-mix(in srgb, var(--success) 14%, transparent); color: color-mix(in srgb, var(--success) 75%, var(--text)); }
+.account-status.s-open { background: color-mix(in srgb, var(--burn) 14%, transparent); color: color-mix(in srgb, var(--burn) 75%, var(--text)); }
+.account-status.s-locked { background: #b91c1c; color: #fff; }
+#profile-results li.status-head { padding: 8px 10px 2px; font-size: 11px; font-weight: 600; color: var(--muted); cursor: default; }
+#profile-results li.status-head:hover { background: transparent; }
+#bulk-list li { display: flex; align-items: center; gap: 6px; }
+#bulk-list label.check { flex: 1; min-width: 0; }
 #profile-results .label { flex: 1; min-width: 0; display: grid; gap: 2px; }
 #profile-results .label strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 #profile-results .label span { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -889,18 +885,6 @@ button.flash-ok {
   color: var(--success) !important;
   background: color-mix(in srgb, var(--success) 12%, var(--surface)) !important;
 }
-.picker-signin {
-  flex: 0 0 auto;
-  height: 22px;
-  padding: 0 8px;
-  font-size: 11px;
-  font-weight: 600;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-}
-.picker-signin:hover { background: var(--accent); color: var(--accent-text); }
 #orders-search {
   width: 220px;
   height: 28px;
@@ -1002,6 +986,13 @@ button.flash-ok {
 #update-banner button:not(.icon) { padding: 4px 12px; font-size: 12px; }
 #update-dismiss { width: 24px; height: 24px; padding: 0; color: var(--muted); border-color: transparent; background: transparent; }
 
+/* An account the site locked or banned: the bar over its tab, and its label in the tab bar and the list. */
+#locked-bar { display: flex; align-items: center; gap: 10px; padding: 7px 14px; background: #b91c1c; color: #fff; font-size: 12.5px; font-weight: 600; }
+#locked-bar[hidden] { display: none; }
+#locked-bar button { padding: 4px 12px; font-size: 12px; background: #fff; color: #991b1b; border-color: transparent; }
+#locked-text { flex: 1; line-height: 1.4; }
+.tab .profile-tag.locked, .tab[aria-selected="true"] .profile-tag.locked { background: #b91c1c; color: #fff; border-color: transparent; }
+
 /* Dialogs: everything that uses the .modal pattern. New sheets must be added here or they'll
  * render as a plain inline <div> instead of a centered modal with a backdrop. */
 #shortcuts-sheet, #settings-sheet, #orders-sheet,
@@ -1071,8 +1062,6 @@ button.flash-ok {
 .pd-title span { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-head .pd-btn { font-size: 16px; }
 
-.pd-unselect { width: 100%; padding: 6px 10px; font-size: 12px; color: var(--muted); background: var(--surface-2); border-color: transparent; }
-.pd-unselect:hover:not(:disabled) { color: var(--error-text); background: var(--error-bg); border-color: transparent; }
 
 .pd-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 2px; }
 .pd-actions button { flex: 1 1 0; min-width: 0; padding: 6px 8px; font-size: 12px; }
@@ -1441,7 +1430,7 @@ button.danger-solid:hover:not(:disabled) { background: #c92a2a; border-color: #c
 .launch-group > span small { grid-column: 2; color: var(--muted); font-size: 12px; }
 .launch-group input:checked + span { border-color: var(--group-color); background: color-mix(in srgb, var(--group-color) 10%, var(--surface)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--group-color) 30%, transparent); }
 .launch-group input:focus-visible + span { outline: 2px solid var(--group-color); outline-offset: 2px; }
-.group-lock { font-size: 11px; opacity: 0.8; }
+.group-lock { flex: none; width: 13px; height: 13px; background: currentColor; opacity: 0.6; mask: url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3'/%3E%3C/svg%3E") center / contain no-repeat; }
 .group-locked { display: grid; gap: 10px; padding: 12px 14px; border-radius: var(--radius); background: var(--surface-2); }
 .group-locked p { margin: 0; line-height: 1.5; }
 .group-locked button { justify-self: end; }

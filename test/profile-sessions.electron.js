@@ -68,7 +68,7 @@ proxy.listen(listenPort, '127.0.0.1', () => {
   fs.writeFileSync(portFile, String(proxy.address().port));
   fs.writeFileSync(path.join(userData, 'config.json'), JSON.stringify({
     startURL: 'http://profile-sessions.example/',
-    tabCount: 3,
+    tabCount: phase === '1' ? 3 : 6, // after the restart there are 4 accounts, so only 4 tabs
     isolation: 'perTab',
     proxySource: 'rotating',
     rotating: { host: '127.0.0.1', port: proxy.address().port, usernameTemplate: 'session-{session}', password: 'pw' },
@@ -86,8 +86,8 @@ app.whenReady().then(async () => {
     const ui = (code) => win.webContents.executeJavaScript(code);
     await waitFor(() => ui(`document.querySelector('#boot')?.hidden === true`), 'launcher ready');
     await ui(`document.querySelector('#launch-form button[type=submit]').click()`);
-    await waitFor(() => new Set(requests.map((r) => r.user)).size >= 3, 'three tabs loaded');
-    await waitFor(() => ui(`document.querySelectorAll('.tab').length === 3`), 'three tab elements');
+    await waitFor(() => new Set(requests.map((r) => r.user)).size >= (phase === '1' ? 3 : 4), 'the tabs loaded');
+    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${phase === '1' ? 3 : 4}`), 'the tabs');
 
     const port = proxy.address().port;
     if (phase === '1') {
@@ -175,14 +175,15 @@ app.whenReady().then(async () => {
       app.exit(0);
     } else {
       const expected = JSON.parse(fs.readFileSync(path.join(userData, 'expected.json'), 'utf8'));
-      results.alphaAfterRestart = await assign(tabIds[0], 'Alpha');
+      const names = await ui(`state.tabs.map((t) => t.profileName)`);
+      assert.deepEqual(names, ['Alpha', 'Bravo', 'Charlie', 'Delta'], 'Launch opens one tab per account and none without');
+      results.alphaAfterRestart = await reload(tabIds[0]);
       assert.equal(requests.at(-1).sid, expected.alpha, "Alpha's login cookie with no expiry date is kept across a restart too");
-      results.bravoAfterRestart = await assign(tabIds[1], 'Bravo');
+      results.bravoAfterRestart = await reload(tabIds[1]);
       assert.equal(results.alphaAfterRestart, expected.alpha, 'Alpha is still logged in after a restart');
       assert.equal(results.bravoAfterRestart, expected.bravo, 'Bravo is still logged in after a restart');
       assert.equal(await proxyUser(tabIds[0]), expected.alphaPin, 'Alpha keeps its pinned IP after a restart');
       assert.equal(await proxyUser(tabIds[1]), expected.bravoPin, 'Bravo keeps its pinned IP after a restart');
-      await assign(tabIds[2], 'Charlie');
       assert.equal(await proxyUser(tabIds[2]), expected.charliePin, 'Charlie keeps the pool proxy it was moved to');
       console.log(JSON.stringify({ phase, ok: true, ...results }, null, 2));
       app.exit(0);

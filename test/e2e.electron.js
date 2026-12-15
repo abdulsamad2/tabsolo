@@ -133,6 +133,25 @@ const SEAT_FACETS = `{ "facets" : [
     { "offerId" : "o1", "inventoryType" : "resale", "listPrice" : 166, "totalPrice" : 190.5 },
     { "offerId" : "o2", "inventoryType" : "resale", "listPrice" : 222.00 },
     { "offerId" : "o3", "inventoryType" : "primary", "listPrice" : 450.00 } ] } }`;
+// A ticket site's "verify your identity" page, drawn late as a script-made page is. It counts everything it
+// can see of someone reading it: calls to the text and query functions, changes to it, focus and key events.
+const ID_CHECK_PAGE = `<title>Verify</title><main></main><script>
+  window.seen = [];
+  const before = Object.getOwnPropertyNames(window).length;
+  for (const [proto, key] of [[HTMLElement.prototype, 'innerText'], [Node.prototype, 'textContent'], [Document.prototype, 'body']]) {
+    const own = Object.getOwnPropertyDescriptor(proto, key);
+    Object.defineProperty(proto, key, { ...own, get() { seen.push(key); return own.get.call(this); } });
+  }
+  for (const type of ['focus', 'blur', 'keydown', 'mousemove', 'pointerdown', 'selectionchange']) addEventListener(type, () => seen.push(type), true);
+  setTimeout(() => {
+    const main = document.querySelector('main');
+    main.innerHTML = '<h1>To access your account, please verify your identity.</h1><p>Provide an official photo ID</p><button>Verify Through Persona</button><a href="#">Continue Without Verifying</a>';
+    new MutationObserver(() => seen.push('change')).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    window.seen.length = 0;
+  }, 1200);
+  window.newNames = () => Object.getOwnPropertyNames(window).length - before;
+</script>`;
+
 function seatMapServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabsolo-e2e-cert-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=e2e.ticketmaster.com',
@@ -141,6 +160,7 @@ function seatMapServer() {
     if (req.url.includes('/facets?')) return res.writeHead(200, { 'content-type': 'application/json' }).end(SEAT_FACETS);
     if (req.url === '/never') return; // left hanging on purpose
     if (req.url === '/order/storage-frame') return res.writeHead(200, { 'content-type': 'text/html' }).end('<script>navigator.storage.estimate().then((e) => parent.postMessage(e.quota - e.usage, "*"))</script>');
+    if (req.url === '/id-check') return res.writeHead(200, { 'content-type': 'text/html' }).end(ID_CHECK_PAGE);
     if (req.url.includes('/availability')) return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from([1, 2, 3]));
     res.writeHead(200, { 'content-type': 'text/html' }).end(SEAT_MAP);
   });
@@ -606,6 +626,8 @@ app.whenReady().then(async () => {
       const badge = document.querySelector('#__ts-seat-kind');
       return { badge: badge ? badge.parentElement.className + ': ' + badge.parentElement.textContent : '', tag: tip && tip.style.display !== 'none' ? tip.textContent : '' };
     })()`);
+    // The computer's real pointer may cross the test window: only the test's own moves count here.
+    await seatPage(`for (const type of ['mouseover', 'mousemove', 'mouseout']) addEventListener(type, (event) => { if (event.isTrusted) event.stopImmediatePropagation(); }, true)`);
     await seatPage('window.noCard = true');
     await pointAt('AAB');
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -1038,11 +1060,67 @@ app.whenReady().then(async () => {
     await ui(`document.querySelector('[data-cmd="home"]').click()`);
     await waitFor(() => ui(`document.querySelector('#address').value === 'http://fleet-e2e.example/'`), 'home goes to the start page');
 
-    // A no-preference new tab (shift+click +) starts without a profile, so the picker opens for the
-    // user to choose one. (Plain + now smart-assigns a free profile; see newTab in main.js.)
+    // + opens the next account that has no tab yet, one tab each, and nothing once they all have one.
     await ui(`(() => { const s = document.querySelector('#profile-search'); s.value = ''; s.dispatchEvent(new Event('input')); })()`);
-    await run('newTab', { smart: false });
-    await waitFor(() => ui(`!document.querySelector('#profile-picker-menu').hidden && !document.querySelector('#profile-empty').hidden`), 'picker opens on a new tab');
+    const accounts = () => ui(`({ open: state.tabs.map((t) => t.profileId), group: profiles.filter((p) => groupOf(p) === state.activeGroup).map((p) => p.id) })`);
+    const atFirst = await accounts();
+    const unused = atFirst.group.filter((id) => !atFirst.open.includes(id));
+    assert.ok(unused.length > 0, 'an account without a tab, to try + with');
+    const added = [];
+    for (const id of unused) {
+      const tabId = await ui(`window.fleet.invoke('newTab')`);
+      added.push(tabId);
+      await waitFor(() => ui(`state.tabs.find((t) => t.id === ${JSON.stringify(tabId)})?.profileId === ${JSON.stringify(id)}`), 'the new tab has the next unused account');
+    }
+    // An account marked as locked is labelled, and + no longer picks it.
+    const lockedId = unused.at(-1);
+    await ui(`window.fleet.command('selectTab', ${JSON.stringify(added.at(-1))})`);
+    await ui(`window.fleet.command('lockAccount', undefined, { profileId: ${JSON.stringify(lockedId)}, locked: true })`);
+    await waitFor(() => ui(`state.selectedId === ${JSON.stringify(added.at(-1))} && !document.querySelector('#locked-bar').hidden && /^Locked/.test(document.querySelector('.tab[data-id="${added.at(-1)}"] .profile-tag').textContent)`), 'the locked account is shown as locked');
+    await ui(`setPanelOpen(true); togglePicker(true)`);
+    await waitFor(() => ui(`Boolean(document.querySelector('#profile-results li[data-id="${lockedId}"] .account-status.s-locked'))`), 'locked in the list');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.writeFileSync(path.join(outDir, 'locked-account.png'), (await win.webContents.capturePage()).toPNG());
+    const cut = await ui(`(() => { const name = document.querySelector('#profile-results li[data-id="${lockedId}"] strong'); return { box: name.clientWidth, text: name.scrollWidth, tags: [...name.children].map((c) => [c.textContent, Math.round(c.getBoundingClientRect().width)]) }; })()`);
+    assert.ok(cut.text <= cut.box, `the labels fit in the list: ${JSON.stringify(cut)}`);
+    await ui(`togglePicker(false)`);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'locked-accounts.json'), 'utf8'))[lockedId], 'the mark is kept on disk');
+    await ui(`window.fleet.command('closeTab', ${JSON.stringify(added.pop())})`);
+    await waitFor(() => ui(`!state.tabs.some((t) => t.profileId === ${JSON.stringify(lockedId)})`), 'its tab closed');
+    assert.equal(await ui(`window.fleet.invoke('newTab')`), null, 'a new tab skips the locked account');
+    await ui(`window.fleet.command('lockAccount', undefined, { profileId: ${JSON.stringify(lockedId)}, locked: false })`);
+    await waitFor(() => ui(`!state.lockedAccounts[${JSON.stringify(lockedId)}]`), 'the mark is removed');
+    added.push(await ui(`window.fleet.invoke('newTab')`));
+    await waitFor(() => ui(`state.tabs.find((t) => t.id === ${JSON.stringify(added.at(-1))})?.profileId === ${JSON.stringify(lockedId)}`), 'the account is used again');
+    // The site's ID check page marks the account by itself, and the page sees nothing of it being read.
+    const lockTab = added.at(-1);
+    await ui(`window.fleet.command('selectTab', ${JSON.stringify(lockTab)})`);
+    await ui(`window.fleet.command('navigate', ${JSON.stringify(lockTab)}, 'https://e2e.ticketmaster.com/id-check')`);
+    await waitFor(() => ui(`state.lockedAccounts[${JSON.stringify(lockedId)}]?.reason === 'ID check' && /ID check/.test(document.querySelector('#locked-text').textContent)`), 'the ID check page marks the account');
+    const idPage = webContents.getAllWebContents().find((c) => c.getURL() === 'https://e2e.ticketmaster.com/id-check');
+    const noticed = await idPage.executeJavaScript('({ seen: window.seen, added: window.newNames() })');
+    results.idCheckPageSaw = noticed;
+    assert.deepEqual(noticed.seen, [], 'the page did not notice being read');
+    assert.deepEqual(await ui('Object.keys(state.lockedAccounts)'), [lockedId], 'only that account');
+    await ui(`document.documentElement.dataset.theme = 'dark'; setPanelOpen(true)`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.writeFileSync(path.join(outDir, 'dark.png'), (await win.webContents.capturePage()).toPNG());
+    await ui(`document.documentElement.dataset.theme = 'system'`);
+    await ui(`document.querySelector('#locked-clear').click()`);
+    await waitFor(() => ui(`document.querySelector('#locked-bar').hidden`), 'cleared from the bar');
+    await idPage.executeJavaScript(`history.replaceState(null, '', location.href)`);
+    await new Promise((resolve) => setTimeout(resolve, 3200));
+    assert.equal(await ui(`document.querySelector('#locked-bar').hidden`), true, 'the same page does not mark it again');
+    await ui(`window.fleet.command('navigate', ${JSON.stringify(lockTab)}, 'http://fleet-e2e.example/')`);
+    const full = (await accounts()).open.length;
+    await ui(`document.querySelector('#new-tab').click()`);
+    await waitFor(() => ui(`/already has a tab open/.test(document.querySelector('#notice').textContent)`), 'told that every account is open');
+    assert.equal(await ui(`window.fleet.invoke('openURLs', undefined, ['http://fleet-e2e.example/a'])`), 0, 'pasted links open no tab without an account either');
+    assert.equal((await accounts()).open.length, full, 'no tab without an account');
+    assert.ok(added.includes(await ui(`window.fleet.invoke('newTab', undefined, { profileId: ${JSON.stringify(unused[0])} })`)), 'asking for an open account goes to its tab');
+    for (const tabId of added.slice(0, -1)) await ui(`window.fleet.command('closeTab', ${JSON.stringify(tabId)})`);
+    await ui(`window.fleet.command('selectTab', ${JSON.stringify(added.at(-1))})`);
+    await waitFor(() => ui(`state.selectedId === ${JSON.stringify(added.at(-1))}`), 'the last new tab in front');
     fs.writeFileSync(path.join(outDir, 'new-tab-picker.png'), (await win.webContents.capturePage()).toPNG());
 
     // Picking an account with a homepage: the homepage loads only once the account's proxy is in place,
@@ -1241,6 +1319,48 @@ app.whenReady().then(async () => {
     await ui(`showNotice('Testing zero layout shift')`);
     const chromeDuringNotice = await ui(`document.querySelector('#chrome').getBoundingClientRect().height`);
     assert.equal(chromeDuringNotice, chromeBeforeNotice, 'showing a notice does not shift page layout');
+
+    // Zoom from the bottom bar: the page itself is zoomed, and 100% puts it back.
+    const zoomed = () => visibleWc().getZoomFactor().toFixed(2);
+    const zoomLabel = () => ui(`document.querySelector('.st-zoom-level').textContent`);
+    for (const [cmd, factor, label] of [['zoomIn', '1.10', '110%'], ['zoomIn', '1.25', '125%'], ['zoomOut', '1.10', '110%'], ['zoomReset', '1.00', '100%'], ['zoomOut', '0.90', '90%'], ['zoomReset', '1.00', '100%']]) {
+      await ui(`document.querySelector('#status-strip [data-cmd="${cmd}"]').click()`);
+      await waitFor(async () => zoomed() === factor && (await zoomLabel()) === label, `${cmd} shows ${label}`);
+    }
+
+    // An account that is already open: marked in the list, and clicking it goes to its tab without loading anything.
+    assert.equal(await ui(`document.querySelectorAll('.picker-signin, #profile-details .quick-login-btn').length`), 0, 'no sign-in buttons in the profile list');
+    const tabOf = (id) => ui(`state.tabs.find((t) => t.profileId === ${JSON.stringify(id)})?.id`);
+    const openId = await ui(`state.tabs.find((t) => t.profileId && profiles.some((p) => p.id === t.profileId && groupOf(p) === state.activeGroup)).profileId`);
+    const openTab = await tabOf(openId);
+    const tagShown = () => ui(`(() => { const tag = document.querySelector('.tab[data-id="${openTab}"] .profile-tag'); return tag.getBoundingClientRect().width > 0 && tag.textContent; })()`);
+    assert.equal(await tagShown(), await ui(`profiles.find((p) => p.id === ${JSON.stringify(openId)}).profile`), 'the tab names its account');
+    const clickAccount = async () => {
+      await ui(`(() => { const s = document.querySelector('#profile-search'); s.value = ''; s.dispatchEvent(new Event('input')); renderPickerList(); document.querySelector('#profile-results li[data-id="${openId}"]').click(); })()`);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    };
+    const otherTab = await ui(`state.tabs.find((t) => t.profileId !== ${JSON.stringify(openId)})?.id ?? window.fleet.invoke('newTab')`);
+    await ui(`window.fleet.command('selectTab', ${JSON.stringify(otherTab)})`);
+    await waitFor(() => ui(`state.selectedId === ${JSON.stringify(otherTab)}`), 'another tab in front');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await ui(`document.querySelector('#profile-search').value = ''; renderPickerList()`);
+    assert.match(await ui(`document.querySelector('#profile-results li[data-id="${openId}"].in-use .account-status.s-open')?.title`), /^Open in tab/, 'marked as open');
+    // Every account says whether it is free, under a heading with the count, and agrees with the open tabs.
+    const statuses = await ui(`(() => { const open = new Set(state.tabs.map((t) => t.profileId)); return [...document.querySelectorAll('#profile-results li[data-id]')].map((li) => ({ open: open.has(li.dataset.id), says: li.querySelector('.account-status').textContent })); })()`);
+    results.accountStatuses = statuses;
+    assert.ok(statuses.length > 1 && statuses.every((s) => s.open === (s.says !== 'Free')), JSON.stringify(statuses));
+    assert.ok(statuses.some((s) => !s.open), 'a free account in the list');
+    assert.ok(await ui(`[...document.querySelectorAll('#profile-results .status-head')].some((h) => /^Free \\(\\d+\\)$/.test(h.textContent))`), 'free accounts under their heading');
+    await ui(`setPanelOpen(true); togglePicker(true)`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.writeFileSync(path.join(outDir, 'open-accounts.png'), (await win.webContents.capturePage()).toPNG());
+    await ui(`togglePicker(false)`);
+    const loadsBefore = requests.length;
+    await clickAccount();
+    assert.equal(await ui('state.selectedId'), openTab, 'the click goes to the tab that has it');
+    await clickAccount();
+    assert.equal(await ui(`state.tabs.filter((t) => t.profileId === ${JSON.stringify(openId)}).length >= 1 && state.selectedId`), openTab, 'a second click changes nothing');
+    assert.equal(requests.length, loadsBefore, 'no page was loaded again');
 
     // Quick Login + @account / >command palette + askInput modal.
     assert.equal(await ui(`Boolean(document.querySelector('#quick-login-btn'))`), true, 'Quick login button in toolbar');

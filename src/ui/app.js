@@ -206,6 +206,9 @@ function renderTabs() {
     const ptag = el.querySelector('.profile-tag');
     if (tab.profileName) { ptag.textContent = tab.profileName; ptag.hidden = false; }
     else ptag.hidden = true;
+    const locked = Boolean(state.lockedAccounts?.[tab.profileId]);
+    if (locked) ptag.textContent = `Locked · ${tab.profileName}`;
+    ptag.classList.toggle('locked', locked);
     el.querySelector('.spinner').hidden = !tab.loading;
     el.querySelector('.load-bar').hidden = !tab.loading;
     el.querySelector('.note-dot').hidden = !tab.note;
@@ -726,12 +729,6 @@ function renderProfileDetails(profile, tab) {
   const more = iconButton('⋮', 'menu', 'More actions');
   head.append(profileAvatar(profile), title, more);
 
-  const unselect = Object.assign(document.createElement('button'), {
-    type: 'button', className: 'pd-unselect', textContent: 'Unselect profile',
-    title: `Remove ${profile.profile} from tab ${tab.slot}`,
-  });
-  unselect.dataset.action = 'unselect';
-
   // Primary actions.
   const actions = document.createElement('div');
   actions.className = 'pd-actions';
@@ -739,7 +736,6 @@ function renderProfileDetails(profile, tab) {
   // (review before submitting) stays on the Ctrl/⌘ Shift F shortcut.
   const fill = Object.assign(iconButton('Autofill', 'autofill-submit', "Fill the form and click the page's Continue/Save/Login button (Ctrl/⌘ Shift Enter). Ctrl/⌘ Shift F fills without submitting."), { id: 'autofill', className: 'primary-soft' });
   actions.append(fill);
-  actions.append(Object.assign(iconButton('Quick login', 'auto-login', 'Open the login page for this account, fill credentials and sign in (⌘1)'), { className: 'quick-login-btn' }));
   if (profile.cards.length > 1) {
     const select = document.createElement('select');
     select.id = 'autofill-card';
@@ -791,7 +787,7 @@ function renderProfileDetails(profile, tab) {
       : detailRow(`CVV${n}`, 'Not saved', { copy: '' }));
   });
 
-  details.replaceChildren(head, unselect, actions, detailHeading('Details'), ...rows);
+  details.replaceChildren(head, actions, detailHeading('Details'), ...rows);
 
   if (profile.notes) {
     details.append(detailHeading('Notes'), Object.assign(document.createElement('p'), { className: 'pd-notes', textContent: profile.notes }));
@@ -853,6 +849,31 @@ const activeGroupInfo = () => state.groups?.find((g) => g.key === state.activeGr
 const groupNameOf = (key) => state.groups?.find((g) => g.key === key)?.name ?? (key || 'Ungrouped');
 const activeProfiles = () => (state.activeGroup === null ? [] : profiles.filter((p) => groupOf(p) === state.activeGroup));
 
+const lockedOn = (id) => new Date(state.lockedAccounts[id].at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+/** The red bar over a tab whose account is marked as locked. */
+function renderLockedBar() {
+  const tab = selectedTab();
+  const locked = Boolean(state.lockedAccounts?.[tab?.profileId]);
+  $('#locked-bar').hidden = !locked;
+  if (locked) $('#locked-text').textContent = `${tab.profileName} is locked${state.lockedAccounts[tab.profileId].reason ? `: the site asks for an ${state.lockedAccounts[tab.profileId].reason}` : ' or banned'} (${lockedOn(tab.profileId)}). Don't buy with this account.`;
+}
+$('#locked-next').addEventListener('click', () => command('newTab'));
+$('#locked-clear').addEventListener('click', () => command('lockAccount', undefined, { profileId: selectedTab()?.profileId, locked: false }));
+
+const ACCOUNT_KINDS = ['this', 'free', 'open', 'locked'];
+const ACCOUNT_HEADINGS = { this: 'This tab', free: 'Free', open: 'Open in other tabs', locked: 'Locked' };
+/** Whether an account is free, and if not, where it is: said the same way in every list of accounts. */
+function accountStatus(id, tab = selectedTab()) {
+  const slots = state.tabs.filter((t) => t.profileId === id).map((t) => t.slot);
+  const where = slots.length ? `Open in tab${slots.length === 1 ? '' : 's'} ${slots.join(', ')}` : '';
+  const lock = state.lockedAccounts?.[id];
+  if (lock) return { kind: 'locked', slots, short: 'Locked', text: [`Locked since ${lockedOn(id)}${lock.reason ? ` (${lock.reason})` : ''}`, where].filter(Boolean).join(' · ') };
+  if (tab?.profileId === id) return { kind: 'this', slots, short: 'This tab', text: where };
+  if (slots.length) return { kind: 'open', slots, short: slots.length === 1 ? `Tab ${slots[0]}` : `${slots.length} tabs`, text: where };
+  return { kind: 'free', slots, short: 'Free', text: 'Free: not open in any tab' };
+}
+
 function renderPickerList(tab = selectedTab()) {
   if (!tab) return;
   // The list is about to be rebuilt, so the keyboard cursor resets.
@@ -875,21 +896,21 @@ function renderPickerList(tab = selectedTab()) {
     return;
   }
   const allMatches = searchProfiles($('#profile-search').value).filter((p) => groupOf(p) === state.activeGroup);
+  // Free accounts first, each kind under its own heading.
+  const statusOf = new Map(allMatches.map((p) => [p.id, accountStatus(p.id, tab)]));
+  const kindOf = (p) => statusOf.get(p.id).kind;
+  allMatches.sort((a, b) => ACCOUNT_KINDS.indexOf(kindOf(a)) - ACCOUNT_KINDS.indexOf(kindOf(b)));
   const matches = allMatches.slice(0, 200);
-  const slotsByProfile = new Map();
-  for (const t of state.tabs) {
-    if (!t.profileId) continue;
-    if (!slotsByProfile.has(t.profileId)) slotsByProfile.set(t.profileId, []);
-    slotsByProfile.get(t.profileId).push(t.slot);
-  }
-  $('#profile-results').replaceChildren(...matches.map((p) => {
-    const slots = slotsByProfile.get(p.id) ?? [];
+  let section = null;
+  $('#profile-results').replaceChildren(...matches.flatMap((p) => {
+    const status = statusOf.get(p.id);
     const item = document.createElement('li');
     item.dataset.id = p.id;
     item.id = `po-${p.id}`;
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', String(p.id === tab.profileId));
     item.classList.toggle('active', p.id === tab.profileId);
+    item.classList.toggle('in-use', status.slots.length > 0);
     const text = document.createElement('div');
     text.className = 'label';
     const name = Object.assign(document.createElement('strong'), { textContent: `${p.favorite ? '★ ' : ''}${p.profile}` });
@@ -905,20 +926,17 @@ function renderPickerList(tab = selectedTab()) {
       dot.setAttribute('aria-label', `Login status: ${health.status}`);
       name.prepend(dot);
     }
-    if (slots.length > 0) {
-      name.append(Object.assign(document.createElement('span'), {
-        className: 'in-use-tag', textContent: slots.length === 1 ? `Tab ${slots[0]}` : `${slots.length} tabs`,
-        title: `Assigned to tab${slots.length === 1 ? '' : 's'} ${slots.join(', ')}`,
-      }));
-    }
     text.append(name, Object.assign(document.createElement('span'), { textContent: p.email ?? '' }));
-    const signBtn = Object.assign(document.createElement('button'), {
-      type: 'button', className: 'picker-signin', textContent: 'Sign in',
-      title: `Assign ${p.profile} to this tab and run Quick Login`,
+    item.append(profileAvatar(p), text, Object.assign(document.createElement('span'), {
+      className: `account-status s-${status.kind}`, textContent: status.short, title: status.text,
+    }));
+    if (status.kind === section) return item;
+    section = status.kind;
+    const heading = Object.assign(document.createElement('li'), {
+      className: 'status-head', textContent: `${ACCOUNT_HEADINGS[section]}${section === 'this' ? '' : ` (${allMatches.filter((m) => kindOf(m) === section).length})`}`,
     });
-    signBtn.dataset.quickSignin = p.id;
-    item.append(profileAvatar(p), text, signBtn);
-    return item;
+    heading.setAttribute('role', 'presentation');
+    return [heading, item];
   }));
   if (matches.length === 0) {
     $('#profile-results').replaceChildren(Object.assign(document.createElement('li'), {
@@ -953,14 +971,14 @@ const profileMenu = $('#profile-menu');
 function openProfileMenu(profile, anchor) {
   const rect = anchor.getBoundingClientRect();
   profileMenu.replaceChildren(
-    menuButton('🔑 Quick login on this tab', 'quick-login'),
-    ...(profile.url ? [menuButton('🌐 Open homepage on this tab', 'open-url')] : []),
-    menuButton('✏ Edit', 'edit'),
-    menuButton(profile.favorite ? '☆ Unstar' : '★ Favorite', 'favorite'),
-    menuButton('👯 Duplicate as new profile', 'duplicate'),
-    ...(profile.id === selectedTab()?.profileId ? [menuButton('🩺 Check connections', 'check')] : []),
-    menuButton('🧹 Clear cookies', 'clear-cookies'),
-    menuButton('🗑 Delete', 'delete', true),
+    ...(profile.url ? [menuButton('Open homepage on this tab', 'open-url')] : []),
+    menuButton('Edit', 'edit'),
+    menuButton(profile.favorite ? 'Remove from favorites' : 'Add to favorites', 'favorite'),
+    menuButton(state.lockedAccounts?.[profile.id] ? 'Not locked any more' : 'Mark as locked or banned', 'lock'),
+    menuButton('Duplicate as new profile', 'duplicate'),
+    ...(profile.id === selectedTab()?.profileId ? [menuButton('Check connections', 'check')] : []),
+    menuButton('Clear cookies', 'clear-cookies'),
+    menuButton('Delete', 'delete', true),
   );
   profileMenu.dataset.id = profile.id;
   profileMenu.hidden = false;
@@ -980,16 +998,7 @@ document.addEventListener('click', (event) => {
   if (!profileMenu.hidden && !event.target.closest('#profile-menu') && event.target.dataset.action !== 'menu') closeProfileMenu();
 });
 
-$('#profile-results').addEventListener('click', async (event) => {
-  const quickBtn = event.target.closest('button[data-quick-signin]');
-  if (quickBtn) {
-    event.stopPropagation();
-    const profile = profiles.find((p) => p.id === quickBtn.dataset.quickSignin);
-    if (!profile) return;
-    togglePicker(false);
-    await quickLoginProfileOnTab(profile, state.selectedId);
-    return;
-  }
+$('#profile-results').addEventListener('click', (event) => {
   const item = event.target.closest('li[data-id]');
   const profile = item && profiles.find((p) => p.id === item.dataset.id);
   if (!profile) return;
@@ -1000,6 +1009,13 @@ $('#profile-results').addEventListener('click', async (event) => {
     return;
   }
   togglePicker(false);
+  // An account that is already open is shown, not loaded again: a repeated click must not restart its page.
+  const open = selectedTab()?.profileId === profile.id ? selectedTab() : state.tabs.find((t) => t.profileId === profile.id);
+  if (open) {
+    if (open.id !== state.selectedId) command('selectTab', open.id);
+    showNotice(`${profile.profile} is already open in ${open.id === state.selectedId ? 'this tab' : `tab ${open.slot}`}.`);
+    return;
+  }
   command('setProfile', state.selectedId, { profileId: profile.id, url: profile.url || null });
 });
 $('#profile-results').addEventListener('contextmenu', (event) => {
@@ -1017,8 +1033,8 @@ profileMenu.addEventListener('click', async (event) => {
   closeProfileMenu();
   const action = button.dataset.action;
   if (action === 'edit') openEditor(profile);
-  else if (action === 'quick-login') quickLoginProfileOnTab(profile, state.selectedId);
   else if (action === 'check') runCheckConnections();
+  else if (action === 'lock') command('lockAccount', undefined, { profileId: profile.id, locked: !state.lockedAccounts?.[profile.id] });
   else if (action === 'favorite') {
     const result = await window.fleet.saveProfile({ id: profile.id, favorite: !profile.favorite });
     if (result.errors?.length) showNotice(result.errors.join(' '));
@@ -3095,22 +3111,12 @@ function renderLaunchGroups() {
   }));
 }
 
-async function quickLoginProfileOnTab(profile, tabId = state.selectedId) {
-  if (!profile || !tabId) return;
-  const tab = state.tabs.find((t) => t.id === tabId);
-  if (!tab) return;
-  if (tab.profileId !== profile.id) {
-    await window.fleet.invoke('setProfile', tabId, { profileId: profile.id, url: profile.url || null });
-  }
-  return runAutoLogin(tabId);
-}
-
 async function runAutoLogin(tabId = state.selectedId, triggerBtn = null) {
   const tab = state.tabs.find((t) => t.id === tabId);
   if (!tab?.profileId) {
     setPanelOpen(true);
     togglePicker(true);
-    showNotice('Pick an account (or click Sign in beside it) to run Quick Login.');
+    showNotice('Pick an account for this tab, then run Quick login.');
     return;
   }
   showNotice(`Signing in as ${tab.profileName || 'account'}…`);
@@ -3166,10 +3172,8 @@ $('#profile-details').addEventListener('click', async (event) => {
     } finally {
       button.disabled = false;
     }
-  } else if (action === 'unselect') command('setProfile', state.selectedId, null);
-  else if (action === 'autofill') runAutofill(button);
+  } else if (action === 'autofill') runAutofill(button);
   else if (action === 'autofill-submit') runFillNext(button);
-  else if (action === 'auto-login') runAutoLogin(state.selectedId, button);
   else if (action === 'menu') openProfileMenu(profile, button);
 });
 $('#profile-empty').addEventListener('click', (event) => {
@@ -3271,7 +3275,8 @@ function renderBulkList() {
     const box = Object.assign(document.createElement('input'), { type: 'checkbox', checked: checkedProfiles.has(p.id) });
     box.dataset.id = p.id;
     label.append(box, Object.assign(document.createElement('span'), { textContent: p.email ? `${p.profile} · ${p.email}` : p.profile }));
-    item.append(label);
+    const status = accountStatus(p.id, null);
+    item.append(label, Object.assign(document.createElement('span'), { className: `account-status s-${status.kind}`, textContent: status.short, title: status.text }));
     return item;
   }));
 }
@@ -3593,6 +3598,7 @@ function render() {
   document.body.classList.toggle('tabs-dense', state.tabs.length >= 15);
   renderTabs();
   renderToolbar();
+  renderLockedBar();
   renderPanel();
   renderRecorderButton();
   renderStatusStrip();
@@ -3613,7 +3619,7 @@ function renderFavoriteProfiles() {
     const chip = document.createElement('button');
     chip.className = 'fav-chip';
     chip.textContent = initials;
-    chip.title = `${p.profile} — Click: new tab · Shift+Click: new tab & Quick Login`;
+    chip.title = `${p.profile} — Click: open its tab · Shift+Click: also Quick Login`;
     chip.dataset.profileId = p.id;
     chip.style.setProperty('--avatar', color);
     if (p.color) chip.style.background = p.color;
@@ -3632,7 +3638,7 @@ function renderFavoriteProfiles() {
 document.addEventListener('click', async (event) => {
   const chip = event.target.closest('#fav-profiles .fav-chip');
   if (!chip || !chip.dataset.profileId) return;
-  const newTabId = await window.fleet.invoke('newTab', undefined, { smart: false, profileId: chip.dataset.profileId });
+  const newTabId = await window.fleet.invoke('newTab', undefined, { profileId: chip.dataset.profileId });
   if (event.shiftKey && newTabId) {
     window.fleet.invoke('autoLogin', newTabId, 0);
   }
@@ -3669,6 +3675,7 @@ function renderStatusStrip() {
   const bulkCount = selectedTabIds().length;
   const selectedText = multi.size > 0 ? ` · ${bulkCount} selected` : '';
   strip.querySelector('.st-tabs').innerHTML = `${state.tabs.length} tab${state.tabs.length === 1 ? '' : 's'}${escapeHTML(attnText)}${escapeHTML(selectedText)}`;
+  strip.querySelector('.st-zoom-level').textContent = `${Math.round((tab?.zoom ?? 1) * 100)}%`;
   const mins = Math.floor((Date.now() - sessionStartedAt) / 60000);
   const label = mins < 60 ? `${mins}m` : `${Math.floor(mins / 60)}h ${mins % 60}m`;
   strip.querySelector('.st-timer').innerHTML = label;
@@ -3962,6 +3969,9 @@ function paletteCommands() {
     { kind: 'cmd', id: 'clone-next', title: 'Open current page in next unused account', meta: 'Account', run: () => command('cloneIntoNextProfile') },
     { kind: 'cmd', id: 'autofill', title: 'Autofill + submit current form', meta: '⌘⇧Enter', run: () => runFillNext() },
     { kind: 'cmd', id: 'burn', title: 'Switch current tab to a new IP', meta: '⌘B', run: () => command('burn') },
+    { kind: 'cmd', id: 'zoom-in', title: 'Zoom in', meta: '⌘+', run: () => command('zoomIn') },
+    { kind: 'cmd', id: 'zoom-out', title: 'Zoom out', meta: '⌘−', run: () => command('zoomOut') },
+    { kind: 'cmd', id: 'zoom-reset', title: 'Reset zoom to 100%', meta: '⌘0', run: () => command('zoomReset') },
     { kind: 'cmd', id: 'close-dupes', title: 'Close duplicate tabs', meta: 'Cleanup', run: () => command('closeDuplicateTabs') },
     { kind: 'cmd', id: 'copy-urls', title: 'Copy all open tab URLs', meta: 'Clipboard', run: () => command('copyAllTabUrls') },
     { kind: 'cmd', id: 'health', title: 'Check all account logins', meta: 'Health', run: () => $('#profile-check-health')?.click() },
@@ -3992,7 +4002,7 @@ function buildPaletteItems(raw) {
           tabId: existingTab?.id ?? null,
           slot: existingTab?.slot ?? null,
           title: p.profile,
-          meta: [existingTab ? `Tab ${existingTab.slot}` : 'Open new tab · Shift+Enter: Quick login', p.email].filter(Boolean).join(' · '),
+          meta: [accountStatus(p.id, null).text, p.email].filter(Boolean).join(' · '),
         };
       });
   }
@@ -4020,7 +4030,7 @@ function buildPaletteItems(raw) {
       profile: p,
       tabId: state.tabs.find((t) => t.profileId === p.id)?.id ?? null,
       title: p.profile,
-      meta: [p.email, 'Shift+Enter: Quick login'].filter(Boolean).join(' · '),
+      meta: [accountStatus(p.id, null).text, p.email].filter(Boolean).join(' · '),
     }));
   const cmdMatches = paletteCommands()
     .filter((c) => c.title.toLowerCase().includes(q))
@@ -4049,7 +4059,7 @@ function executePaletteItem(item, { quickLogin = false } = {}) {
       command('selectTab', item.tabId);
       if (quickLogin) runAutoLogin(item.tabId);
     } else {
-      window.fleet.invoke('newTab', undefined, { smart: false, profileId: item.profile.id, select: true }).then((newId) => {
+      window.fleet.invoke('newTab', undefined, { profileId: item.profile.id, select: true }).then((newId) => {
         if (quickLogin && newId) runAutoLogin(newId);
       });
     }
@@ -4126,11 +4136,7 @@ tabsEl.addEventListener('contextmenu', (event) => {
   command('tabMenu', el.dataset.id, selectedTabIds());
 });
 
-$('#new-tab').addEventListener('click', (event) => {
-  // Plain click → smart profile assignment picks the next free profile.
-  // Shift+click → always open the picker (useful when you want a fresh unassigned tab).
-  command('newTab', undefined, { smart: !event.shiftKey });
-});
+$('#new-tab').addEventListener('click', () => command('newTab')); // opens the next account that has no tab yet
 $('#new-tab').title = 'New tab (Shift+click: pick profile manually)';
 $('#reload').addEventListener('click', () => command(selectedTab()?.loading ? 'stop' : 'reload'));
 for (const button of document.querySelectorAll('[data-cmd]')) {

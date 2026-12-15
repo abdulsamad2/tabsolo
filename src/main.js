@@ -34,6 +34,7 @@ const { normalizeConfig, validateConfig, createPool, fetchRemoteProxyList, proxy
 const { checkProxies: checkProxyReputations } = require('./reputation');
 const { createOrderStatusStore } = require('./orderStatus');
 const { checkAll: checkAllAccounts } = require('./accountHealth');
+const { isAccountSite, lockReason } = require('./locked-page');
 const { requestVia } = require('./request');
 const { clockSkewFrom } = require('./clock');
 const { pathToFileURL } = require('node:url');
@@ -518,7 +519,7 @@ async function openOrderTab(order) {
   const event = orderToEvent(order);
   const url = await eventPageURL(event);
   if (!url || mode !== 'browser') return;
-  const tab = createTab({ url });
+  const tab = createTab({ url, profileId: accountForTab() });
   setNote(tab, sync.eventSearchNote(event));
   tabOrderPayload.set(tab, order);
   ensureOrderStatusStore().touch(order.id);
@@ -808,10 +809,12 @@ async function deleteProfiles(ids) {
   for (const tab of tabs.filter((t) => remove.has(t.profileId))) await setProfile(tab, null);
   for (const id of remove) {
     profileSessions.delete(id);
+    delete lockedMap()[id];
     // Deleting a profile also deletes its logins and site data.
     await session.fromPartition(profilePartition(id)).clearStorageData().catch(() => {});
   }
   profiles = profiles.filter((p) => !remove.has(p.id));
+  writeData('locked-accounts.json', lockedMap());
   await saveProfiles();
   sendState();
 }
@@ -1138,7 +1141,15 @@ async function startSession(newConfig) {
     }
     notify(`Restored ${saved.tabs.length} tab${saved.tabs.length === 1 ? '' : 's'} from last session.`);
   } else {
-    for (let i = 0; i < config.tabCount; i++) createTab({ select: i === 0 });
+    // One account per tab, and no tab without one. The first always opens: a session needs a tab.
+    for (let i = 0; i < config.tabCount; i++) {
+      const free = nextUnusedProfile();
+      if (i > 0 && !free && hasActiveGroup()) {
+        notify(`Opened ${i} of ${config.tabCount} tabs: one for each usable account in ${groupName(settings.activeGroup)}.`);
+        break;
+      }
+      createTab({ select: i === 0, profileId: free?.id ?? accountForTab() });
+    }
   }
   sendState();
   saveSessionState();
@@ -1380,7 +1391,7 @@ async function runPlaybookOnURL(url, playbookId, orderContext = null, { profileI
   if (!url || !/^https?:/i.test(url)) return { error: 'Give a valid https:// URL.' };
   const playbook = playbooksStore.readPlaybook(app.getPath('userData'), playbookId);
   if (!playbook) return { error: 'Playbook not found.' };
-  const tab = createTab({ url, select: true, profileId });
+  const tab = createTab({ url, select: true, profileId: profileId ?? accountForTab() });
   // Wait for the tab to finish loading, then kick off the replay. 10s cap so a stuck proxy
   // doesn't hang the UI forever — the replay still runs after that, just maybe on a half-loaded
   // page which the user can then abort.
@@ -2368,7 +2379,7 @@ function closeTab(tab, { force = false } = {}) {
     groups = groups.filter((g) => g.id !== tab.groupId);
   }
   if (tabs.length === 0) {
-    createTab();
+    createTab({ profileId: accountForTab() });
     return;
   }
   if (selectedId === tab.id) selectTab((tabs[index] ?? tabs[tabs.length - 1]).id);
@@ -3777,18 +3788,106 @@ function layout() {
   });
 }
 
+const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5]; // Chrome's own
+
+/** Zooms the tab's page one step in (1) or out (-1), or back to 100% (0). As in Chrome, it holds for the site. */
+function zoomTab(tab, direction) {
+  const contents = tab.view.webContents;
+  const now = contents.getZoomFactor();
+  const next = direction === 0 ? 1
+    : direction > 0 ? ZOOM_STEPS.find((step) => step > now + 0.01) : ZOOM_STEPS.findLast((step) => step < now - 0.01);
+  if (next) contents.setZoomFactor(next);
+  sendState();
+}
+
+// Accounts the site locked, suspended or stopped with an ID check: { [profileId]: { at, reason } };
+// `reason` is what the page said, or null when the user marked it.
+let lockedAccounts = null;
+function lockedMap() {
+  if (!lockedAccounts) {
+    try { lockedAccounts = JSON.parse(fs.readFileSync(dataPath('locked-accounts.json'), 'utf8')) ?? {}; } catch { lockedAccounts = {}; }
+    for (const [id, entry] of Object.entries(lockedAccounts)) if (typeof entry === 'number') lockedAccounts[id] = { at: entry, reason: null };
+  }
+  return lockedAccounts;
+}
+
+/** Marks an account as locked, or as usable again. It stays so after a restart. */
+function setAccountLocked(profileId, locked, reason = null) {
+  const profile = findProfile(profileId);
+  if (!profile) return;
+  if (locked) lockedMap()[profileId] = { at: Date.now(), reason };
+  else {
+    delete lockedMap()[profileId];
+    // The page that marked it may still be open: it must not mark the account again at once.
+    for (const tab of tabs) if (tab.profileId === profileId) tab.lockClearedOn = tab.view.webContents.getURL();
+  }
+  writeData('locked-accounts.json', lockedMap());
+  sendState();
+  notify(locked ? `${profile.profile} is ${reason ? `locked: the site asks for an ${reason}` : 'marked as locked'}. New tabs skip it.` : `${profile.profile} is no longer marked as locked.`);
+}
+
+/**
+ * Marks the tab's account when its page says the account is locked. Approved by the owner on 2026-12-16:
+ * the visible text only, on the ticket sites only, read from an isolated world the page can't see.
+ */
+async function checkLockedPage(tab) {
+  const contents = tab.view.webContents;
+  if (contents.isDestroyed()) return;
+  const url = contents.getURL();
+  const { profileId } = tab;
+  if (!profileId || lockedMap()[profileId] || tab.lockClearedOn === url || !isAccountSite(url)) return;
+  const text = await inHumanWorld(contents, "document.body ? document.body.innerText.slice(0, 20000) : ''").catch(() => '');
+  const reason = lockReason(text);
+  // The tab may have moved on, or been given another account, while the page was read.
+  if (reason && tabs.includes(tab) && tab.profileId === profileId && tab.view.webContents === contents && contents.getURL() === url) setAccountLocked(profileId, true, reason);
+}
+
+// Its own listener, so the engine's page setup stays as it is. The message can be drawn well after the load.
+app.on('web-contents-created', (_created, contents) => {
+  let timers = [];
+  const look = () => {
+    timers.forEach(clearTimeout);
+    timers = [500, 2500, 7000].map((ms) => setTimeout(() => {
+      const tab = tabs.find((t) => t.view?.webContents === contents);
+      if (tab) checkLockedPage(tab);
+    }, ms));
+  };
+  for (const event of ['dom-ready', 'did-stop-loading', 'did-navigate-in-page']) contents.on(event, look);
+  contents.once('destroyed', () => timers.forEach(clearTimeout));
+});
+
 function nextUnusedProfile() {
-  const groupProfiles = profiles.filter(inActiveGroup);
+  const groupProfiles = profiles.filter((p) => inActiveGroup(p) && !lockedMap()[p.id]);
   const inUse = new Set(tabs.map((t) => t.profileId).filter(Boolean));
   return groupProfiles.find((p) => !inUse.has(p.id)) || null;
 }
 
+/**
+ * The account for a tab about to open. Tabs always carry one, so undefined means: open nothing (the user
+ * is told why). null only while there are no accounts at all, when TabSolo is a plain browser.
+ */
+function claimAccount() {
+  if (profiles.length === 0) return null;
+  if (!hasActiveGroup()) {
+    notify('Choose the group you are working in first; new tabs open with its accounts.');
+    win?.webContents.send('toggle-panel', 'pick-profile');
+    return undefined;
+  }
+  const free = nextUnusedProfile();
+  if (!free) notify(`Every account in ${groupName(settings.activeGroup)} already has a tab open${profiles.some((p) => inActiveGroup(p) && lockedMap()[p.id]) ? ' or is locked' : ''}.`);
+  return free?.id;
+}
+
+/** For tabs that must open whatever happens (orders, the last tab closed): a free account, else the current tab's, else any. */
+const accountForTab = () => nextUnusedProfile()?.id ?? selectedTab()?.profileId ?? profiles.find(inActiveGroup)?.id ?? null;
+
 function openCleanTab({ url = null } = {}) {
   if (mode !== 'browser') return null;
-  const free = nextUnusedProfile();
-  const target = url || free?.url || config.startURL || 'about:blank';
-  const tab = createTab({ url: target, profileId: free?.id ?? null, select: true });
-  notify(free ? `Opened clean tab on ${free.profile}.` : 'Opened clean tab (all accounts already open).');
+  const profileId = claimAccount();
+  if (profileId === undefined) return null;
+  const free = findProfile(profileId);
+  const tab = createTab({ url: url || free?.url || config.startURL || 'about:blank', profileId, select: true });
+  if (free) notify(`Opened clean tab on ${free.profile}.`);
   return tab;
 }
 
@@ -3796,7 +3895,7 @@ function cloneIntoNextProfile(tab) {
   if (!tab || mode !== 'browser') return null;
   const free = nextUnusedProfile();
   if (!free) {
-    notify('Every account in this group already has a tab open.');
+    notify('Every account in this group already has a tab open or is locked.');
     return null;
   }
   const url = intendedURL(tab) || free.url || config.startURL;
@@ -3935,12 +4034,17 @@ function showMoreMenu() {
 function showTabMenu(tab, multi) {
   const can = perTabProxies();
   const groupProfiles = profiles.filter(inActiveGroup);
-  const profileItems = groupProfiles.slice(0, 40).map((profile) => ({
-    label: profile.profile,
-    type: 'radio',
-    checked: tab.profileId === profile.id,
-    click: () => setProfile(tab, profile.id),
-  }));
+  const profileItems = groupProfiles.slice(0, 40).map((profile) => {
+    const open = tabs.filter((t) => t.profileId === profile.id);
+    const status = [lockedMap()[profile.id] && 'locked', open.length > 0 && `open in tab ${open.map((t) => t.slot).join(', ')}`].filter(Boolean).join(', ') || 'free';
+    return {
+      label: `${profile.profile}  (${status})`,
+      type: 'radio',
+      checked: tab.profileId === profile.id,
+      // As in the profile list: an account that is already open is shown, not opened a second time.
+      click: () => (open.length > 0 ? selectTab(open.includes(tab) ? tab.id : open[0].id) : setProfile(tab, profile.id)),
+    };
+  });
   // When the user right-clicks a tab that's part of a larger multi-select, show the bulk variants
   // at the top of the menu so repetitive per-tab clicks turn into a single action.
   const bulkIds = Array.isArray(multi) && multi.includes(tab.id) && multi.length > 1 ? multi.slice() : null;
@@ -3989,6 +4093,7 @@ function showTabMenu(tab, multi) {
     },
     { label: 'Quick Login', enabled: Boolean(tab.profileId), click: () => inTurn(tab, () => autoLogin(tab)) },
     { label: 'Autofill From Profile', enabled: Boolean(tab.profileId), click: () => autofill(tab) },
+    { label: 'Account Is Locked or Banned', type: 'checkbox', checked: Boolean(lockedMap()[tab.profileId]), enabled: Boolean(tab.profileId), click: () => setAccountLocked(tab.profileId, !lockedMap()[tab.profileId]) },
     { label: 'Clear Profile Cookies', enabled: Boolean(tab.profileId), click: () => clearProfileCookies(tab) },
     { type: 'separator' },
     { label: 'Burn IP and Reload', enabled: can, click: () => burnIP(tab) },
@@ -4080,6 +4185,7 @@ function snapshot() {
     mode,
     groups: groupList(),
     clockZone,
+    lockedAccounts: lockedMap(),
     activeGroup: hasActiveGroup() ? settings.activeGroup : null,
     recording: recordingActive,
     recordedCount: recordedActions.length,
@@ -4125,6 +4231,7 @@ function snapshot() {
         profileId: profile?.id ?? null,
         profileName: profile?.profile ?? null,
         muted: contents.isAudioMuted?.() ?? false,
+        zoom: contents.getZoomFactor(),
         pinned: Boolean(tab.pinned),
         attention: Boolean(tab.attention),
         watchPattern: tab.watchPattern || null,
@@ -4153,24 +4260,23 @@ const commands = {
     if (!Array.isArray(urls) || mode !== 'browser') return 0;
     const clean = urls.map((u) => toURL(u)).filter(Boolean).slice(0, 30);
     if (clean.length === 0) return 0;
-    const groupProfiles = profiles.filter(inActiveGroup);
-    const inUse = new Set(tabs.map((t) => t.profileId).filter(Boolean));
-    let first = null;
+    let opened = 0;
     for (const url of clean) {
-      const free = groupProfiles.find((p) => !inUse.has(p.id));
-      if (free) inUse.add(free.id);
-      const tab = createTab({ url, profileId: free?.id ?? null, select: !first });
-      if (!first) first = tab;
+      const profileId = claimAccount();
+      if (profileId === undefined) break;
+      createTab({ url, profileId, select: opened === 0 });
+      opened++;
     }
-    notify(`Opened ${clean.length} URL${clean.length === 1 ? '' : 's'} across tabs.`);
-    return clean.length;
+    if (opened === clean.length) notify(`Opened ${opened} URL${opened === 1 ? '' : 's'} across tabs.`);
+    else if (opened > 0) notify(`Opened ${opened} of ${clean.length} URLs: every account now has a tab open.`);
+    return opened;
   },
   // Opens the event's Ticketmaster search in a new tab.
   searchEvent: async (_tab, event) => {
     const url = await eventPageURL(event ?? {});
     if (!url || mode !== 'browser') return;
     // The window asks for the profile first; the tab opens straight in that profile's session.
-    const tab = createTab({ url, profileId: event?.profileId ?? null });
+    const tab = createTab({ url, profileId: event?.profileId ?? accountForTab() });
     setNote(tab, sync.eventSearchNote(event));
     // Keep the order details on the tab so the seat-matcher script can read them once the user has
     // picked the correct event from the search results and reached the event page itself.
@@ -4178,29 +4284,20 @@ const commands = {
     // Promote the order from "new" to "working" so the Orders panel can filter it out of the queue.
     if (event?.id || event?.orderId) ensureOrderStatusStore().touch(event.id ?? event.orderId);
   },
+  // `profileId` asks for one account (favourites, the command box); otherwise the next one not open yet.
   newTab: (_tab, options) => {
-    // Three entry points: explicit profile id (favorite chip), smart assignment (plain +), or no
-    // preference (shift+click +). Picker only opens when no profile was found and some exist.
-    const explicitId = options?.profileId;
-    const explicitURL = typeof options?.url === 'string' && options.url.trim() ? toURL(options.url) : null;
-    const smart = options?.smart !== false && !explicitId;
-    let chosenProfileId = explicitId || null;
-    if (smart && !chosenProfileId) {
-      const groupProfiles = profiles.filter(inActiveGroup);
-      if (groupProfiles.length > 0) {
-        const inUse = new Set(tabs.map((t) => t.profileId).filter(Boolean));
-        const free = groupProfiles.find((p) => !inUse.has(p.id));
-        if (free) chosenProfileId = free.id;
-      }
+    const profileId = options?.profileId ?? claimAccount();
+    if (profileId === undefined) return null;
+    const open = options?.profileId && tabs.find((t) => t.profileId === profileId);
+    if (open) {
+      selectTab(open.id);
+      return open.id;
     }
-    const createOpts = {};
-    if (chosenProfileId) createOpts.profileId = chosenProfileId;
-    if (explicitURL) createOpts.url = explicitURL;
+    const createOpts = { profileId };
     if (typeof options?.select === 'boolean') createOpts.select = options.select;
-    const tab = createTab(createOpts);
-    if (!tab.profileId && profiles.length > 0 && !explicitId && !explicitURL) win?.webContents.send('toggle-panel', 'pick-profile');
-    return tab.id;
+    return createTab(createOpts).id;
   },
+  lockAccount: (_tab, options) => setAccountLocked(options?.profileId, Boolean(options?.locked)),
   assignProfiles: (_tab, options) => assignProfiles(options),
   refreshAll: () => tabs.forEach(reloadTab),
   burnAll: () => burnAll(),
@@ -4254,6 +4351,9 @@ const commands = {
   insertText: (tab, text) => insertText(tab, text),
   tabMenu: (tab, multi) => showTabMenu(tab, Array.isArray(multi) ? multi : null),
   reload: (tab) => reloadTab(tab),
+  zoomIn: (tab) => zoomTab(tab, 1),
+  zoomOut: (tab) => zoomTab(tab, -1),
+  zoomReset: (tab) => zoomTab(tab, 0),
   // Home: the tab's profile homepage when it has one, otherwise the launch screen's start page.
   home: (tab) => spaced(tab, () => loadInTab(tab, findProfile(tab.profileId)?.url || config.startURL)),
   stop: (tab) => tab.view.webContents.stop(),
@@ -4710,6 +4810,11 @@ function updateMenu() {
         { label: 'Reload', accelerator: A.reload, enabled: inBrowser, click: send('reload') },
         { label: 'Home', accelerator: process.platform === 'darwin' ? 'Cmd+Shift+H' : 'Alt+Home', enabled: inBrowser, click: send('home') },
         { label: 'Refresh All Tabs', accelerator: 'CmdOrCtrl+Shift+R', enabled: inBrowser, click: send('refreshAll') },
+        { type: 'separator' },
+        { label: 'Zoom In', accelerator: A.zoomIn, enabled: inBrowser, click: send('zoomIn') },
+        { label: 'Zoom In', accelerator: 'CmdOrCtrl+=', enabled: inBrowser, visible: false, click: send('zoomIn') }, // the + key without Shift
+        { label: 'Zoom Out', accelerator: A.zoomOut, enabled: inBrowser, click: send('zoomOut') },
+        { label: 'Actual Size', accelerator: A.zoomReset, enabled: inBrowser, click: send('zoomReset') },
         { type: 'separator' },
         {
           label: 'Open Location',

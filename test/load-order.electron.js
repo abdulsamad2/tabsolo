@@ -80,7 +80,7 @@ app.whenReady().then(async () => {
       return t.every((title) => title === 'loaded') && t;
     }, 'all tabs show their page');
     await ui(`window.fleet.saveSettings({ matchProxyTimezone: false })`);
-    await ui(`window.fleet.command('newTab', undefined, { smart: false })`);
+    await ui(`window.fleet.command('newTab')`);
     await waitFor(() => requests.length === TABS + 1 && requests.at(-1).end, 'new tab loads with clock matching disabled');
     const page = win.contentView.children.find((v) => v.getVisible()).webContents;
     await page.executeJavaScript(`window.open(${JSON.stringify(`http://127.0.0.1:${server.address().port}/popup`)}); 0`);

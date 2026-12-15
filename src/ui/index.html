@@ -129,7 +129,7 @@
           <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
         </button>
         <form id="address-form">
-          <input id="address" type="text" autocomplete="off" spellcheck="false" placeholder="Search or enter a website address · Shift+Enter selected · Alt+Enter new tab">
+          <input id="address" type="text" autocomplete="off" spellcheck="false" placeholder="Search or enter a website address" title="Shift+Enter: open in the selected tabs · Alt+Enter: open in a new tab">
           <ul id="address-suggest" class="address-suggest" hidden role="listbox"></ul>
         </form>
         <select id="region" title="Region for this tab" aria-label="Region" hidden></select>
@@ -138,7 +138,7 @@
         <button id="clear-tab-btn" class="burn reset" title="Clear this tab's cookies, cache and saved logins, give it a new IP from the pool, and reload">Clear tab</button>
         <button id="quick-login-btn" class="quick-login-btn" type="button" title="Quick Login: sign in with this tab's account (⌘1 on selected tabs)">Quick login</button>
         <button id="group-badge" class="group-badge" hidden title="The group of accounts for this session. It's locked until TabSolo restarts.">
-          <span class="group-dot" aria-hidden="true"></span><span class="group-badge-name"></span><span class="group-lock" aria-hidden="true">🔒</span>
+          <span class="group-dot" aria-hidden="true"></span><span class="group-badge-name"></span><span class="group-lock" aria-hidden="true"></span>
         </button>
         <div id="fav-profiles" class="fav-profiles" title="Click a favorite profile to open a tab with it"></div>
         <button id="orders-open" class="orders-feature" title="Your Automatiq Sync orders" hidden>Orders</button>
@@ -160,6 +160,11 @@
         <button id="update-download" hidden>Download</button>
         <button id="update-install" class="primary-soft" hidden>Restart &amp; install</button>
         <button id="update-dismiss" class="icon" aria-label="Dismiss">×</button>
+      </div>
+      <div id="locked-bar" role="alert" hidden>
+        <span id="locked-text"></span>
+        <button id="locked-next" type="button">Open another account</button>
+        <button id="locked-clear" type="button">Not locked</button>
       </div>
       <div id="error-bar" role="alert" hidden>
         <span id="error-text"></span>
@@ -184,7 +189,7 @@
           <div class="profile-picker">
             <button id="profile-picker-btn" class="picker-trigger" aria-haspopup="listbox" aria-expanded="false">
               <span class="picker-label">Profile</span>
-              <span class="picker-caret" aria-hidden="true">▾</span>
+              <span class="picker-caret" aria-hidden="true"></span>
             </button>
             <div id="profile-picker-menu" hidden>
               <div id="picker-search-context" class="picker-context" hidden>
@@ -195,7 +200,7 @@
               <div id="picker-group-head" class="picker-group-head" hidden>
                 <span class="group-dot" aria-hidden="true"></span>
                 <span class="picker-group-name"></span>
-                <button type="button" class="link" id="picker-change-group" title="The group is locked for this session">🔒 Locked</button>
+                <button type="button" class="link" id="picker-change-group" title="TabSolo works in this group until you restart it">This session</button>
               </div>
               <input id="profile-search" type="search" placeholder="Search profiles…" autocomplete="off"
                      role="combobox" aria-expanded="false" aria-controls="profile-results" aria-autocomplete="list" aria-label="Search profiles">
@@ -379,6 +384,11 @@
       <span class="st-item st-tabs" title="Open tabs"></span>
       <div id="notice" class="st-notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
       <span class="st-item st-timer" title="Session uptime"></span>
+      <span class="st-zoom" role="group" aria-label="Page zoom">
+        <button data-cmd="zoomOut" title="Zoom out (Ctrl/⌘ −)" aria-label="Zoom out">−</button>
+        <button data-cmd="zoomReset" class="st-zoom-level" title="Reset zoom to 100% (Ctrl/⌘ 0)">100%</button>
+        <button data-cmd="zoomIn" title="Zoom in (Ctrl/⌘ +)" aria-label="Zoom in">+</button>
+      </span>
       <button id="st-history-btn" class="st-history-btn" title="Recent messages">History</button>
     </footer>
     <div id="history-popover" class="history-popover" hidden>
