@@ -1,6 +1,6 @@
 {
-  "approved": "Baseline: 1.0.18 as released (ab1beaa)",
-  "version": "1.0.18",
+  "approved": "Owner approved on 2026-12-19 (\"ok do 2\"): the Accept-Language request header is moved back to Chrome's place, straight after Accept-Encoding, on all pages including sign-in. Language stays US English; nothing else changes.",
+  "version": "1.0.19",
   "parts": {
     "src/stealth-preload.js": "6f7b449bd8862fa2",
     "src/clock.js": "44b9f2bdf5205e68",
@@ -23,7 +23,7 @@
     "src/main.js › PAGE_LANGUAGES": "d94a5a224566209f",
     "src/main.js › STEALTH_PRELOAD": "ce5d67bb39cb8f29",
     "src/main.js › partitionSeed": "3aa65b75702e47fc",
-    "src/main.js › stealthifySession": "e480fe7af8bf6dd6",
+    "src/main.js › stealthifySession": "33a318bd1d7c536e",
     "src/main.js › SHARED_PARTITION": "a9999105033bf99d",
     "src/main.js › SHEETS_PARTITION": "e7b4ce2565494ebd",
     "src/main.js › MAX_PROXY_AUTH_ATTEMPTS": "12ec9dd123375aba",

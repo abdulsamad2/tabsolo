@@ -91,6 +91,7 @@ app.userAgentFallback = CLEAN_USER_AGENT;
 // navigator.languages (--lang and setUserAgent's languages only reach the UI and the header), so the
 // debugger overrides it in each page, iframe and worker (prepareFrameTarget), and the header agrees.
 const PAGE_LANGUAGES = 'en-US,en';
+const LANGUAGE_HEADER = 'en-US,en;q=0.9'; // PAGE_LANGUAGES as Chromium writes it in Accept-Language
 app.commandLine.appendSwitch('lang', 'en-US'); // before app.ready
 // A frame of another site keeps one storage area whatever page it sits in (as Chrome before 115):
 // reportChromeStorage names storage by address alone and would not reach such a frame otherwise. Before app.ready.
@@ -140,12 +141,23 @@ function stealthifySession(ses) {
     const headers = details.url.startsWith('https://')
       ? { 'sec-ch-ua': CH_UA_BRANDS, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': CH_UA_PLATFORM }
       : {};
+    // The debugger's US English makes the page write Accept-Language itself, in front. Chrome's network
+    // layer writes it straight after Accept-Encoding, so it is moved there (owner approved 2026-12-19).
+    // One a script set to something else stays where the script put it, as in Chrome.
+    let early = null;
+    let encoded = false;
     for (const [key, value] of Object.entries(details.requestHeaders)) {
       const lower = key.toLowerCase();
       if (lower === 'user-agent') headers[key] = CLEAN_USER_AGENT;
       else if (lower === 'sec-ch-ua-full-version-list') headers[key] = CH_UA_FULL;
+      else if (lower === 'accept-language' && value === LANGUAGE_HEADER && !encoded) early = key;
       else if (!lower.startsWith('sec-ch-ua')) headers[key] = value;
+      if (lower === 'accept-encoding') {
+        encoded = true;
+        if (early) headers[early] = LANGUAGE_HEADER;
+      }
     }
+    if (early && !encoded) headers[early] = LANGUAGE_HEADER; // no Accept-Encoding to follow: last
     callback({ requestHeaders: headers });
   });
   // What a new Chrome profile would ask about is refused; what Chrome allows by itself (background sync,

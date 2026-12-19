@@ -61,7 +61,8 @@ const proxy = http.createServer((req, res) => {
     return;
   }
   const cookie = /visitor=(\w+)/.exec(req.headers.cookie ?? '')?.[1] ?? null;
-  requests.push({ user, cookie, path: new URL(req.url).pathname, language: req.headers['accept-language'], ua: req.headers['user-agent'] });
+  const names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((name) => name.toLowerCase());
+  requests.push({ user, cookie, path: new URL(req.url).pathname, language: req.headers['accept-language'], languageAfter: names[names.indexOf('accept-language') - 1], ua: req.headers['user-agent'] });
   res.writeHead(200, {
     'content-type': 'text/html',
     ...(cookie ? {} : { 'set-cookie': `visitor=${crypto.randomUUID().slice(0, 8)}; Path=/` }),
@@ -578,6 +579,8 @@ app.whenReady().then(async () => {
     assert.deepEqual(results.identity.worker, results.identity.page, 'a worker reads what its page reads');
     assert.deepEqual({ ...results.identity.page, brands: null }, { brands: null, languages: 'en-US,en', language: 'en-US', locale: 'en-US' });
     assert.deepEqual([...new Set(requests.map((r) => r.language))], ['en-US,en;q=0.9'], 'every request names the same languages');
+    // Where Chrome's own network layer writes it. The debugger's language override alone puts it in front of Accept.
+    assert.deepEqual([...new Set(requests.map((r) => r.languageAfter))], ['accept-encoding'], 'Accept-Language follows Accept-Encoding in every request, as in Chrome');
     // What Ticketmaster's bot check reads answers as in Chrome (traced on the real page 2026-12-13): storage is
     // "what the site uses + 10 GiB" in the page and in another site's frame, not this computer's free disk
     // space; nothing is kept for good unasked; the device list names no speaker; what Chrome allows or
