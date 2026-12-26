@@ -40,6 +40,7 @@ const ACTIONS = [
   // Tabs ---------------------------------------------------------------------------------------
   { id: 'newTab',           group: 'Tabs', label: 'New tab',                      accelerator: 'CmdOrCtrl+T',       scope: 'menu' },
   { id: 'openCleanTab',     group: 'Tabs', label: 'New clean tab (unused account)', accelerator: 'CmdOrCtrl+Shift+N', scope: 'menu' },
+  { id: 'newPlainTab',      group: 'Tabs', label: 'New tab without a profile',    accelerator: 'CmdOrCtrl+Alt+T',   scope: 'menu' },
   { id: 'closeTab',         group: 'Tabs', label: 'Close current tab',            accelerator: 'CmdOrCtrl+W',       scope: 'menu' },
   { id: 'reopenClosed',     group: 'Tabs', label: 'Reopen last closed tab',       accelerator: 'CmdOrCtrl+Shift+T', scope: 'menu' },
   { id: 'duplicate',        group: 'Tabs', label: 'Duplicate tab',                accelerator: 'CmdOrCtrl+Shift+D', scope: 'menu' },

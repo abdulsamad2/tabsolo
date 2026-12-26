@@ -571,6 +571,8 @@ label > input, label > select, label > textarea { color: var(--text); font-size:
 .tab:hover .close, .tab[aria-selected="true"] .close { opacity: 1; }
 .tab .close:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
 #new-tab { color: var(--muted); font-size: 18px; }
+#new-plain-tab { flex: none; margin-left: 4px; padding: 3px 8px; border-color: transparent; background: transparent; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+#new-plain-tab:hover { background: var(--surface-2); color: var(--text); }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* flex-wrap so a long proxy pill + group badge + favorite chips wrap to a second row instead of
@@ -1139,16 +1141,31 @@ body.order-note #order-rows { flex: 0 1 auto; min-height: 0; overflow-y: auto; p
 #profile-bulk .inline button { flex: 1; }
 
 /* Color / timer / note / quick fill tuck away under one disclosure. */
-#tab-tools > summary {
+:is(#tab-tools, #tab-list) > summary {
   cursor: pointer; padding: 12px 16px; font-size: 12px; font-weight: 500; color: var(--muted);
   list-style: none; display: flex; align-items: baseline; gap: 8px;
 }
-#tab-tools > summary::-webkit-details-marker { display: none; }
-#tab-tools > summary::before { content: "▸"; font-size: 10px; transition: transform 120ms ease; }
-#tab-tools[open] > summary::before { transform: rotate(90deg); }
-#tab-tools > summary .hint { font-size: 11px; color: var(--subtle); }
-#tab-tools > summary:hover { color: var(--text); }
-#tab-tools section { border-top: 1px solid var(--border); }
+:is(#tab-tools, #tab-list) > summary::-webkit-details-marker { display: none; }
+:is(#tab-tools, #tab-list) > summary::before { content: "▸"; font-size: 10px; transition: transform 120ms ease; }
+:is(#tab-tools, #tab-list)[open] > summary::before { transform: rotate(90deg); }
+:is(#tab-tools, #tab-list) > summary .hint { font-size: 11px; color: var(--subtle); }
+:is(#tab-tools, #tab-list) > summary:hover { color: var(--text); }
+:is(#tab-tools, #tab-list) section { border-top: 1px solid var(--border); }
+
+/* Tab list: every tab as a row. The tab's colour is the bar on the left. */
+#tab-list-rows { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; max-height: 46vh; overflow-y: auto; }
+.tl-row {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: auto; min-height: 0; padding: 5px 8px;
+  text-align: left; background: transparent; border: 0; border-left: 3px solid var(--tl-color, transparent); border-radius: 4px;
+}
+.tl-row[aria-current="true"] { background: var(--surface-2); }
+.tl-slot { flex: 0 0 auto; min-width: 18px; text-align: right; font-size: 11px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+.tl-text { flex: 1 1 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-text small { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.tl-site { color: var(--muted); }
+.tl-flag { flex: 0 0 auto; font-size: 10.5px; padding: 1px 5px; border-radius: 3px; background: var(--surface-2); color: var(--muted); font-variant-numeric: tabular-nums; }
+.tl-flag.bad { color: var(--burn); font-weight: 600; }
+.tl-flag.hit { color: var(--accent); font-weight: 600; }
 
 /* ---------- Settings ---------- */
 

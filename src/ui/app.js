@@ -395,7 +395,76 @@ function renderPanel() {
     noteEl.value = tab.note;
     noteEl.dataset.tabId = tab.id;
   }
+  renderTabList();
 }
+
+// ---------- Tab list ----------
+// Every tab as a row in the side panel, from what the window already knows about each tab: its account,
+// address, title, note, timer and alerts. Nothing is read from a page.
+const tabSite = (tab) => { try { return new URL(tab.url).host.replace(/^www\./, ''); } catch { return ''; } };
+const tabNeedsLook = (tab) => Boolean(tab.attention || tab.timerDone || tab.error);
+const NEVER = Number.MAX_SAFE_INTEGER;
+const TAB_LIST_SORTS = {
+  account: (a, b) => (a.profileName ?? '\uffff').localeCompare(b.profileName ?? '\uffff'),
+  site: (a, b) => tabSite(a).localeCompare(tabSite(b)),
+  timer: (a, b) => (a.timerEndsAt ?? NEVER) - (b.timerEndsAt ?? NEVER),
+  look: (a, b) => tabNeedsLook(b) - tabNeedsLook(a),
+};
+let tabListHTML = null;
+function renderTabList() {
+  $('#tab-list-count').textContent = String(state.tabs.length);
+  if (!$('#tab-list').open) return;
+  const words = $('#tab-list-filter').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = state.tabs.filter((tab) => {
+    const text = `${tab.slot} ${tab.profileName ?? ''} ${tab.url} ${tab.title} ${tab.note}`.toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  const order = TAB_LIST_SORTS[$('#tab-list-sort').value];
+  if (order) shown.sort(order); // a stable sort: ties stay in tab order
+  const html = shown.map((tab) => {
+    const current = tab.id === state.selectedId;
+    const flags = [
+      tab.error ? '<span class="tl-flag bad">Failed</span>' : '',
+      state.lockedAccounts?.[tab.profileId] ? '<span class="tl-flag bad">Locked</span>' : '',
+      tab.timerDone ? '<span class="tl-flag bad">Check</span>' : tab.timerEndsAt ? `<span class="tl-flag tl-timer" data-ends-at="${tab.timerEndsAt}"></span>` : '',
+      tab.attention ? '<span class="tl-flag hit">Reached</span>' : tab.watchPattern ? '<span class="tl-flag">Watching</span>' : '',
+    ].join('');
+    return `<li><button type="button" class="tl-row" data-id="${escapeHTML(tab.id)}" data-color="${escapeHTML(tab.color ?? '')}"${current ? ' aria-current="true"' : ''}>`
+      + `<span class="tl-slot">${tab.slot}</span>`
+      + `<span class="tl-text"><strong>${escapeHTML(tab.profileName ?? 'No profile')}</strong> <span class="tl-site">${escapeHTML(tabSite(tab))}</span>`
+      + `<small>${escapeHTML(tab.note ? `${tab.title} · ${tab.note}` : tab.title)}</small></span>${flags}</button></li>`;
+  }).join('') || '<li class="hint">No tab matches.</li>';
+  // Rewritten only when a row changed, so a row keeps the keyboard focus while pages load.
+  if (html === tabListHTML) return;
+  tabListHTML = html;
+  const rows = $('#tab-list-rows');
+  const focused = document.activeElement?.closest('#tab-list-rows .tl-row')?.dataset.id;
+  rows.innerHTML = html;
+  if (focused) rows.querySelector(`.tl-row[data-id="${CSS.escape(focused)}"]`)?.focus();
+  // The page's own rules forbid style attributes in HTML, so each row's colour is set from here.
+  for (const row of rows.querySelectorAll('.tl-row')) if (row.dataset.color) row.style.setProperty('--tl-color', row.dataset.color);
+  tickTabList();
+}
+function tickTabList() {
+  for (const timer of document.querySelectorAll('#tab-list-rows .tl-timer')) timer.textContent = formatRemaining(Number(timer.dataset.endsAt));
+}
+$('#tab-list').open = (() => { try { return localStorage.getItem('tabListOpen') === '1'; } catch { return false; } })();
+$('#tab-list').addEventListener('toggle', () => {
+  try { localStorage.setItem('tabListOpen', $('#tab-list').open ? '1' : ''); } catch {}
+  renderTabList();
+});
+$('#tab-list-filter').addEventListener('input', renderTabList);
+$('#tab-list-sort').addEventListener('change', renderTabList);
+$('#tab-list-rows').addEventListener('click', (event) => {
+  const row = event.target.closest('.tl-row');
+  if (row) command('selectTab', row.dataset.id);
+});
+$('#tab-list-rows').addEventListener('contextmenu', (event) => {
+  const row = event.target.closest('.tl-row');
+  if (!row) return;
+  event.preventDefault();
+  command('tabMenu', row.dataset.id);
+});
 
 function renderSnippets() {
   const list = $('#snippets');
@@ -1648,6 +1717,7 @@ function renderUpdates() {
   $('#setting-auto-open-orders').checked = settings.autoOpenOrders === true;
   $('#setting-orders-page').checked = settings.ordersPage === true;
   $('#setting-order-alarm').checked = settings.orderAlarm !== false;
+  $('#setting-alert-sound').checked = settings.alertSound !== false;
   renderOrdersTab();
   $('#setting-telemetry').checked = settings.telemetryEnabled !== false; // on by default; unchecking opts out
   $('#update-checked').textContent = lastChecked ? `Last checked ${new Date(lastChecked).toLocaleString()}` : '';
@@ -1756,7 +1826,7 @@ $('#update-dismiss').addEventListener('click', () => {
   bannerDismissedFor = `${status.kind}:${status.version ?? ''}`;
   renderUpdates();
 });
-for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-native-apis', 'nativePageAPIs'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-throttle-bg', 'throttleBackground'], ['#setting-fresh-start', 'freshStart'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-orders-page', 'ordersPage'], ['#setting-order-alarm', 'orderAlarm'], ['#setting-telemetry', 'telemetryEnabled']]) {
+for (const [selector, key] of [['#setting-notify', 'notifyUpdates'], ['#setting-autodownload', 'autoDownload'], ['#setting-match-tz', 'matchProxyTimezone'], ['#setting-native-apis', 'nativePageAPIs'], ['#setting-human-input', 'humanInput'], ['#setting-seat-prices', 'seatPrices'], ['#setting-throttle-bg', 'throttleBackground'], ['#setting-fresh-start', 'freshStart'], ['#setting-auto-open-orders', 'autoOpenOrders'], ['#setting-orders-page', 'ordersPage'], ['#setting-order-alarm', 'orderAlarm'], ['#setting-alert-sound', 'alertSound'], ['#setting-telemetry', 'telemetryEnabled']]) {
   $(selector).addEventListener('change', async (event) => {
     updateInfo = await window.fleet.saveSettings({ [key]: event.target.checked });
     renderUpdates();
@@ -2312,12 +2382,15 @@ tabsEl.addEventListener('click', (event) => {
   if (event.target.closest('.tab') && !event.target.closest('.close')) leaveOrdersPage();
 });
 
-/** Three short tones. Sound is an extra: a machine with no audio still gets the tab and the notification. */
-function soundAlarm() {
+// A tab's timer ended or it reached its watched address: three rising tones, unlike the order alarm.
+window.fleet.onAlertSound(() => { if (updateInfo.settings.alertSound !== false) soundAlarm([784, 1047, 1319]); });
+
+/** Short tones. Sound is an extra: a machine with no audio still gets the tab and the notification. */
+function soundAlarm(pitches = [988, 1319, 988, 1319, 988, 1319]) {
   try {
     const audio = new AudioContext();
     // Six loud two-tone beeps, about two seconds: meant to be heard across a room.
-    for (const [i, pitch] of [988, 1319, 988, 1319, 988, 1319].entries()) {
+    for (const [i, pitch] of pitches.entries()) {
       const tone = audio.createOscillator();
       const level = audio.createGain();
       const start = audio.currentTime + i * 0.3;
@@ -3588,6 +3661,7 @@ async function runCheckConnections() {
 // ---------- Rendering ----------
 
 function render() {
+  $('#new-plain-tab').hidden = profiles.length === 0; // with no accounts, + already opens such a tab
   const inBrowser = state.mode === 'browser';
   launcher.hidden = inBrowser;
   browser.hidden = !inBrowser;
@@ -3666,7 +3740,7 @@ function renderStatusStrip() {
     : 'Direct';
   const stats = state.poolStats;
   const cooldownNote = stats && stats.cool > 0 ? ` · ${stats.cool}/${stats.total} cooling` : '';
-  const profile = tab?.profileName || 'No account';
+  const profile = tab?.profileName || 'No profile';
   strip.querySelector('.st-mode').innerHTML = `<strong>${mode}</strong>`;
   strip.querySelector('.st-proxy').innerHTML = `${escapeHTML(proxy)}${escapeHTML(cooldownNote)}`;
   strip.querySelector('.st-profile').innerHTML = escapeHTML(profile);
@@ -3691,6 +3765,7 @@ setInterval(() => {
   }
   const tab = selectedTab();
   if (tab?.timerEndsAt) $('#timer-left').textContent = formatRemaining(tab.timerEndsAt);
+  tickTabList();
 }, 1000);
 
 // Multi-select rules: Cmd/Ctrl-click toggles one tab in the set; Shift-click selects a range from
@@ -3869,17 +3944,18 @@ window.fleet.onBulkShortcut(runBulkShortcut);
 
 // Main process asks us to prompt for a watch pattern (text or /regex/). Simple prompt() is enough
 // here — the input is non-sensitive and this stays out of the way.
-window.fleet.onPromptWatch?.(async ({ tabId, current }) => {
+window.fleet.onPromptWatch?.(async ({ tabIds, current }) => {
+  const many = tabIds.length > 1;
   const value = await askInput({
-    title: 'Watch tab for URL',
-    text: 'Alert when this tab reaches a URL matching this substring or /regex/. Leave empty to clear.',
+    title: many ? `Watch ${tabIds.length} tabs for URL` : 'Watch tab for URL',
+    text: `Alert, with a sound, when ${many ? 'each of these tabs' : 'this tab'} reaches a URL matching this substring or /regex/. Leave empty to clear.`,
     value: current || '',
     placeholder: 'e.g. checkout or /queue|cart/i',
     yes: 'Save watch',
   });
   if (value === null) return;
-  command('setWatchPattern', tabId, value);
-  if (value.trim()) showNotice(`Watching tab for "${value.trim()}"`);
+  for (const tabId of tabIds) command('setWatchPattern', tabId, value);
+  if (value.trim()) showNotice(`Watching ${many ? `${tabIds.length} tabs` : 'tab'} for "${value.trim()}"`);
   else showNotice('Watch cleared.');
 });
 
@@ -3966,6 +4042,7 @@ function paletteCommands() {
     { kind: 'cmd', id: 'quick-login', title: 'Quick login current tab', meta: '⌘1', run: () => runAutoLogin(state.selectedId) },
     { kind: 'cmd', id: 'quick-login-all', title: 'Quick login all open account tabs', meta: 'Bulk', run: () => $('#profile-login-all')?.click() },
     { kind: 'cmd', id: 'clean-tab', title: 'New clean tab (next unused account)', meta: '⌘⇧N', run: () => command('openCleanTab') },
+    { kind: 'cmd', id: 'plain-tab', title: 'New tab without a profile', meta: '⌘⌥T', run: () => command('newPlainTab') },
     { kind: 'cmd', id: 'clone-next', title: 'Open current page in next unused account', meta: 'Account', run: () => command('cloneIntoNextProfile') },
     { kind: 'cmd', id: 'autofill', title: 'Autofill + submit current form', meta: '⌘⇧Enter', run: () => runFillNext() },
     { kind: 'cmd', id: 'burn', title: 'Switch current tab to a new IP', meta: '⌘B', run: () => command('burn') },
@@ -4136,8 +4213,11 @@ tabsEl.addEventListener('contextmenu', (event) => {
   command('tabMenu', el.dataset.id, selectedTabIds());
 });
 
-$('#new-tab').addEventListener('click', () => command('newTab')); // opens the next account that has no tab yet
-$('#new-tab').title = 'New tab (Shift+click: pick profile manually)';
+// + opens the next account that has no tab yet; right-click or Alt+click opens a tab without an account.
+$('#new-tab').addEventListener('click', (event) => command(event.altKey ? 'newPlainTab' : 'newTab'));
+$('#new-tab').addEventListener('contextmenu', (event) => { event.preventDefault(); command('newPlainTab'); });
+$('#new-tab').title = 'New tab on the next free account. Right-click or Alt+click: a tab without a profile.';
+$('#new-plain-tab').addEventListener('click', () => command('newPlainTab'));
 $('#reload').addEventListener('click', () => command(selectedTab()?.loading ? 'stop' : 'reload'));
 for (const button of document.querySelectorAll('[data-cmd]')) {
   button.addEventListener('click', () => command(button.dataset.cmd));

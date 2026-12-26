@@ -90,6 +90,7 @@ contextBridge.exposeInMainWorld('fleet', {
   testOrderAlarm: () => ipcRenderer.send('orders:test-alarm'),
   onPortalFacts: (listener) => ipcRenderer.on('portal-facts', () => listener()),
   onNotice: (listener) => ipcRenderer.on('notice', (_event, text) => listener(text)),
+  onAlertSound: (listener) => ipcRenderer.on('alert-sound', () => listener()),
   switchGroup: (input) => ipcRenderer.invoke('groups:switch', input),
   renameGroup: (input) => ipcRenderer.invoke('groups:rename', input),
   restartForGroup: () => ipcRenderer.invoke('groups:restart'),

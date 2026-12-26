@@ -1569,17 +1569,14 @@ function checkWatchPattern(tab, url) {
     n.show();
   }
   notify(`Tab ${tab.slot}: watched URL matched — ${url}`);
+  win?.webContents.send('alert-sound');
   sendState();
 }
 
-async function promptWatchPattern(tab) {
-  if (!win) return;
-  const current = tab.watchPattern || '';
-  const buttons = current
-    ? ['Save', 'Clear watch', 'Cancel']
-    : ['Save', 'Cancel'];
+/** Asks for the address to watch for, on this tab or on every tab in `tabIds`. */
+function promptWatchPattern(tab, tabIds = [tab.id]) {
   // Electron doesn't ship a prompt dialog; renderer owns the UI prompt. Delegate via IPC.
-  win.webContents.send('prompt-watch', { tabId: tab.id, current });
+  win?.webContents.send('prompt-watch', { tabIds, current: tab.watchPattern || '' });
 }
 
 const TICKETMASTER = /^https:\/\/([a-z0-9-]+\.)?ticketmaster\.(com|ca|co\.uk|de|fr|es|it|nl|com\.au|co\.nz|com\.mx)\//i;
@@ -2342,7 +2339,8 @@ function forgetLoads(tab) {
 
 function destroyView(view) {
   if (win && !win.isDestroyed()) win.contentView.removeChildView(view);
-  if (!view.webContents.isDestroyed()) view.webContents.close();
+  // A view has no page left once that page has closed itself.
+  if (view.webContents && !view.webContents.isDestroyed()) view.webContents.close();
 }
 
 function destroyTab(tab) {
@@ -2656,6 +2654,34 @@ async function removeOrphanPartitions() {
     .map((name) => fs.promises.rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {})));
 }
 
+// A tab that may be holding seats, guessed from its address alone: the page itself is never read.
+// shortcut: knows only these checkout words, so a site that names its cart otherwise gets no warning; add its word here.
+const CART_ADDRESS = /checkout|\/(cart|basket|purchase|payment)\b/i;
+function mayHoldSeats(tab) {
+  if (tab.error) return false; // a page that never loaded holds nothing
+  try { const { host, pathname } = new URL(intendedURL(tab)); return CART_ADDRESS.test(host + pathname); } catch { return false; } // no page yet, or its view is gone
+}
+
+/** Asks before tabs move to a new IP when one of them may hold seats, and always before several are cleared. */
+async function okToSwitchIP(list, clear = false) {
+  if (!clear && !perTabProxies()) return true; // nothing will switch, so there is nothing to ask
+  const held = list.filter(mayHoldSeats).length;
+  if (!win || (!held && !clear)) return true;
+  const many = list.length > 1;
+  const onCart = held ? `${many ? `${held} of them ${held === 1 ? 'is' : 'are'}` : 'This tab is'} on a cart or checkout page. Seats held there can be lost.` : '';
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    buttons: [clear ? 'Clear tabs' : 'New IP', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    message: clear ? `Clear ${list.length} tabs and give them new IPs?` : `Switch ${many ? `${list.length} tabs` : 'this tab'} to a new IP?`,
+    detail: [onCart, clear
+      ? 'Deletes the cookies, site storage, cache and saved logins these tabs use, assigns new IPs from the pool, and reloads. Their accounts are signed out. Other accounts aren’t touched.'
+      : `${many ? 'Each tab' : 'The tab'} reloads on its new IP.`].filter(Boolean).join('\n\n'),
+  });
+  return response === 0;
+}
+
 async function confirmHardReset() {
   if (mode !== 'browser' || !win) return;
   const tab = selectedTab();
@@ -2667,9 +2693,9 @@ async function confirmHardReset() {
     defaultId: 1,
     cancelId: 1,
     message: 'Clear this tab’s cookies and switch its IP?',
-    detail: shared > 0
+    detail: (mayHoldSeats(tab) ? 'This tab is on a cart or checkout page. Seats held there are lost.\n\n' : '') + (shared > 0
       ? `This account is open in ${shared + 1} tabs that share one login and IP, so all of them are signed out, moved to a new IP from the pool, and reloaded. Other accounts aren’t touched.`
-      : 'Deletes the cookies, site storage, cache and saved logins used by this tab, assigns a new IP from the pool, and reloads the page. Other tabs and other accounts aren’t touched.',
+      : 'Deletes the cookies, site storage, cache and saved logins used by this tab, assigns a new IP from the pool, and reloads the page. Other tabs and other accounts aren’t touched.'),
   });
   if (response === 0) await clearThisTab(tab);
 }
@@ -3542,6 +3568,7 @@ function fireTimer(tab) {
     });
     notification.show();
   }
+  win?.webContents.send('alert-sound');
   win?.flashFrame(true);
   sendState();
 }
@@ -3865,7 +3892,13 @@ app.on('web-contents-created', (_created, contents) => {
     }, ms));
   };
   for (const event of ['dom-ready', 'did-stop-loading', 'did-navigate-in-page']) contents.on(event, look);
-  contents.once('destroyed', () => timers.forEach(clearTimeout));
+  contents.once('destroyed', () => {
+    timers.forEach(clearTimeout);
+    // Any page can close itself (a pay or sign-in window does, once it is done). Its tab closes with it:
+    // a tab left without a page made every later action on it fail, and froze the tab strip.
+    if (!win || win.isDestroyed()) return; // the app is closing
+    for (const tab of tabs.filter((t) => t.view && (!t.view.webContents || t.view.webContents.isDestroyed()))) closeTab(tab, { force: true });
+  });
 });
 
 function nextUnusedProfile() {
@@ -3886,7 +3919,7 @@ function claimAccount() {
     return undefined;
   }
   const free = nextUnusedProfile();
-  if (!free) notify(`Every account in ${groupName(settings.activeGroup)} already has a tab open${profiles.some((p) => inActiveGroup(p) && lockedMap()[p.id]) ? ' or is locked' : ''}.`);
+  if (!free) notify(`Every account in ${groupName(settings.activeGroup)} already has a tab open${profiles.some((p) => inActiveGroup(p) && lockedMap()[p.id]) ? ' or is locked' : ''}. Click "+ No profile" for a tab without one.`);
   return free?.id;
 }
 
@@ -3972,7 +4005,7 @@ function showGroupMenu(groupId) {
     { type: 'separator' },
     { label: 'Quick Login All in Group', enabled: memberTabs.some((t) => t.profileId), click: () => memberTabs.filter((t) => t.profileId).forEach((t) => inTurn(t, () => autoLogin(t))) },
     { label: 'Reload Group Tabs', enabled: memberTabs.length > 0, click: () => memberTabs.forEach(reloadTab) },
-    { label: 'Burn IP on Group', enabled: perTabProxies() && memberTabs.length > 0, click: () => memberTabs.forEach((t) => burnIP(t)) },
+    { label: 'Burn IP on Group', enabled: perTabProxies() && memberTabs.length > 0, click: async () => { if (await okToSwitchIP(memberTabs)) memberTabs.forEach((t) => burnIP(t)); } },
     { label: 'Copy Group URLs', enabled: memberTabs.length > 0, click: () => copyAllTabUrls(memberIds) },
     { type: 'separator' },
     { label: 'Ungroup Tabs', click: () => { for (const id of memberIds) ungroupTab(id); } },
@@ -4027,6 +4060,7 @@ function showMoreMenu() {
   const tab = selectedTab();
   Menu.buildFromTemplate([
     { label: 'New Clean Tab (Next Unused Account)', accelerator: 'CmdOrCtrl+Shift+N', click: () => openCleanTab() },
+    { label: 'New Tab Without a Profile', click: () => runCommand('newPlainTab') },
     { label: 'Open Current Page in Next Unused Account', enabled: Boolean(tab), click: () => cloneIntoNextProfile(tab) },
     { type: 'separator' },
     { label: 'Quick Login This Tab', enabled: Boolean(tab?.profileId), click: () => tab && inTurn(tab, () => autoLogin(tab)) },
@@ -4067,8 +4101,9 @@ function showTabMenu(tab, multi) {
     { label: `Clear cookies on ${bulkTabs.length}`, click: async () => {
       await clearCookiesOnTabs(bulkIds); // notifies its own result (incl. partial failures)
     } },
-    { label: `Burn IP on ${bulkTabs.length}`, enabled: can, click: () => bulkTabs.forEach((t) => burnIP(t)) },
-    { label: `Clear & New IP on ${bulkTabs.length}`, click: () => bulkTabs.forEach((t) => clearThisTab(t)) },
+    { label: `Burn IP on ${bulkTabs.length}`, enabled: can, click: async () => { if (await okToSwitchIP(bulkTabs)) bulkTabs.forEach((t) => burnIP(t)); } },
+    { label: `Clear & New IP on ${bulkTabs.length}`, click: async () => { if (await okToSwitchIP(bulkTabs, true)) bulkTabs.forEach((t) => clearThisTab(t)); } },
+    { label: `Watch for URL on ${bulkTabs.length}…`, click: () => promptWatchPattern(tab, bulkIds) },
     { label: `Open sign-in page on ${bulkTabs.length}`, click: () => bulkTabs.forEach((t) => spaced(t, openSignInPage)) },
     { label: `Quick Login on ${bulkTabs.length}`, enabled: bulkTabs.some((t) => t.profileId), click: () => bulkTabs.filter((t) => t.profileId).forEach((t) => inTurn(t, () => autoLogin(t))) },
     { label: `Go Home on ${bulkTabs.length}`, click: () => bulkTabs.forEach((t) => runCommand('home', t.id)) },
@@ -4108,7 +4143,7 @@ function showTabMenu(tab, multi) {
     { label: 'Account Is Locked or Banned', type: 'checkbox', checked: Boolean(lockedMap()[tab.profileId]), enabled: Boolean(tab.profileId), click: () => setAccountLocked(tab.profileId, !lockedMap()[tab.profileId]) },
     { label: 'Clear Profile Cookies', enabled: Boolean(tab.profileId), click: () => clearProfileCookies(tab) },
     { type: 'separator' },
-    { label: 'Burn IP and Reload', enabled: can, click: () => burnIP(tab) },
+    { label: 'Burn IP and Reload', enabled: can, click: () => runCommand('burn', tab.id) },
     { label: tab.proxy ? 'Switch to Local IP' : 'Switch to Proxy', enabled: can, click: () => toggleProxy(tab) },
     {
       label: 'Region',
@@ -4309,10 +4344,16 @@ const commands = {
     if (typeof options?.select === 'boolean') createOpts.select = options.select;
     return createTab(createOpts).id;
   },
+  // A tab with no account, as on a list without accounts: its own fresh session on the pool's next proxy.
+  newPlainTab: () => {
+    const tab = createTab({ profileId: null });
+    if (profiles.length) notify(`Opened a tab without a profile${tab.proxy ? ', on the next proxy from your list' : ''}.`);
+    return tab.id;
+  },
   lockAccount: (_tab, options) => setAccountLocked(options?.profileId, Boolean(options?.locked)),
   assignProfiles: (_tab, options) => assignProfiles(options),
   refreshAll: () => tabs.forEach(reloadTab),
-  burnAll: () => burnAll(),
+  burnAll: async () => { if (await okToSwitchIP(tabs)) return burnAll(); },
   nextTab: () => cycleTab(1),
   previousTab: () => cycleTab(-1),
   endSession: () => endSession(),
@@ -4354,7 +4395,7 @@ const commands = {
   watchOTP: (tab) => watchAndInsertOTP(tab),
   copySecret: (tab, field) => copySecret(tab, field),
   diagnoseSync: (tab) => diagnoseSync(tab),
-  burn: (tab) => burnIP(tab),
+  burn: async (tab) => { if (await okToSwitchIP([tab])) return burnIP(tab); },
   toggleProxy: (tab) => toggleProxy(tab),
   setRegion: (tab, region) => setRegion(tab, region),
   setColor: (tab, hex) => setColor(tab, hex),
@@ -4380,7 +4421,7 @@ const commands = {
 
 const TABLESS = new Set([
   'hardReset', 'clearAll', 'clearAllBrowsingData', 'searchEvent', 'moreMenu', 'groupMenu',
-  'newTab', 'openCleanTab', 'closeDuplicateTabs', 'copyAllTabUrls', 'openURLs',
+  'newTab', 'newPlainTab', 'openCleanTab', 'closeDuplicateTabs', 'copyAllTabUrls', 'openURLs',
   'assignProfiles', 'refreshAll', 'burnAll', 'nextTab', 'previousTab', 'endSession', 'closeTabs', 'clearCookiesOn',
 ]);
 
@@ -4801,6 +4842,7 @@ function updateMenu() {
       submenu: [
         { label: 'New Tab', accelerator: A.newTab, enabled: inBrowser, click: send('newTab') },
         { label: 'New Clean Tab (Unused Account)', accelerator: A.openCleanTab, enabled: inBrowser, click: send('openCleanTab') },
+        { label: 'New Tab Without a Profile', accelerator: A.newPlainTab, enabled: inBrowser, click: send('newPlainTab') },
         { label: 'Duplicate Tab', accelerator: A.duplicate, enabled: inBrowser, click: send('duplicate') },
         { label: 'Close Tab', accelerator: A.closeTab, enabled: inBrowser, click: send('closeTab') },
         { type: 'separator' },
@@ -5234,7 +5276,7 @@ app.on('will-quit', () => {
  * opens, including a check that finished before the window had loaded.
  */
 const UPDATE_CHECK_INTERVAL = 2 * 60 * 60 * 1000;
-const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: false, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true, throttleBackground: true, freshStart: false };
+const SETTINGS_DEFAULTS = { autoDownload: true, notifyUpdates: true, matchProxyTimezone: true, nativePageAPIs: false, autoOpenOrders: false, telemetryEnabled: true, humanInput: true, seatPrices: true, ordersPage: false, orderAlarm: true, alertSound: true, throttleBackground: true, freshStart: false };
 let settings = { ...SETTINGS_DEFAULTS };
 let autoUpdater = null;
 let updateStatus = { kind: 'idle' };

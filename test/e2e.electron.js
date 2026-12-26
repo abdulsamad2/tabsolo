@@ -384,12 +384,27 @@ app.whenReady().then(async () => {
     await ui(`document.querySelector('#panel-toggle').click()`);
     await ui(`document.querySelectorAll('#swatches .swatch')[5].click()`);
     await ui(`(() => { const n = document.querySelector('#note'); n.value = 'Section 104 row F'; n.dispatchEvent(new Event('input')); })()`);
+    await ui(`window.alertSounds = 0; window.fleet.onAlertSound(() => { window.alertSounds += 1; }); 0`);
     await run('setTimer', 0.02);
     const tabState = await waitFor(async () => {
       const tab = (await state()).tabs[0];
       return tab.color && tab.hasNote && tab.timerDone && tab;
     }, 'color, note and finished timer on tab 1').catch(async (error) => { console.error(JSON.stringify(await state()), JSON.stringify(requests.slice(-3))); throw error; });
     results.tab = tabState;
+    await waitFor(() => ui(`window.alertSounds === 1`), 'a finished timer asks the window for the alert sound');
+
+    // Tab list in the side panel: a row for every tab with its note and finished timer, a filter, and a click to go there.
+    await ui(`document.querySelector('#tab-list').open = true`);
+    const tabRows = await waitFor(() => ui(`(() => { const rows = [...document.querySelectorAll('#tab-list-rows .tl-row')]; return rows.length === state.tabs.length && rows.map((row) => row.textContent); })()`), 'a row for every tab');
+    assert.match(tabRows[0], /Section 104 row F/, 'the row shows the tab note');
+    assert.match(tabRows[0], /Check/, 'the row shows the finished timer');
+    const filterTabs = (text) => ui(`(() => { const f = document.querySelector('#tab-list-filter'); f.value = ${JSON.stringify(text)}; f.dispatchEvent(new Event('input')); return document.querySelectorAll('#tab-list-rows .tl-row').length; })()`);
+    assert.equal(await filterTabs('section 104'), 1, 'the filter keeps only the matching tab');
+    assert.equal(await filterTabs(''), tabRows.length);
+    for (const index of [1, 0]) {
+      await ui(`document.querySelectorAll('#tab-list-rows .tl-row')[${index}].click()`);
+      await waitFor(() => ui(`state.selectedId === state.tabs[${index}].id && document.querySelectorAll('#tab-list-rows .tl-row')[${index}].getAttribute('aria-current') === 'true'`), `a click on row ${index + 1} selects its tab`);
+    }
 
     // Quick fill: snippets round-trip encrypted, and Insert types into the page's focused field.
     await ui(`window.fleet.saveSnippets([{ id: 'e', label: 'Email', value: 'fan@example.com', secret: false }, { id: 'p', label: 'Card last 4', value: '4242', secret: true }])`);
@@ -432,6 +447,21 @@ app.whenReady().then(async () => {
     const alphaUser = await waitFor(() => requests.slice(requestsBeforeAlpha)
       .find((r) => r.path === '/checkout' && r.user.startsWith('u-us-') && r.user !== userBefore)?.user, 'tab reloads through its pinned pool proxy');
     results.profileProxy = alphaUser;
+
+    // New IP on a cart or checkout address asks first, and Cancel leaves the tab where it is. (The
+    // Burn IP step above is on another address: a question there would have hung this run.)
+    const realBox = dialog.showMessageBox;
+    let ipAsked = null;
+    dialog.showMessageBox = async (_win, options) => { ipAsked = options; return { response: 1 }; };
+    await waitFor(() => win.contentView.children.find((v) => v.getVisible())?.webContents.getURL().endsWith('/checkout'), 'the tab is on the checkout address');
+    const beforeAsk = requests.length;
+    await run('burn');
+    await waitFor(() => ipAsked, 'New IP asks on a checkout address');
+    assert.match(ipAsked.message, /this tab to a new IP/);
+    assert.match(ipAsked.detail, /cart or checkout page/);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(requests.slice(beforeAsk).filter((r) => r.user !== alphaUser), [], 'Cancel keeps the tab on its IP');
+    dialog.showMessageBox = realBox;
 
     const filledTab = await waitFor(async () => {
       for (const wc of webContents.getAllWebContents()) {
@@ -1068,7 +1098,7 @@ app.whenReady().then(async () => {
     const accounts = () => ui(`({ open: state.tabs.map((t) => t.profileId), group: profiles.filter((p) => groupOf(p) === state.activeGroup).map((p) => p.id) })`);
     const atFirst = await accounts();
     const unused = atFirst.group.filter((id) => !atFirst.open.includes(id));
-    assert.ok(unused.length > 0, 'an account without a tab, to try + with');
+    assert.ok(unused.length > 0, `an account without a tab, to try + with: ${JSON.stringify(atFirst)}`);
     const added = [];
     for (const id of unused) {
       const tabId = await ui(`window.fleet.invoke('newTab')`);
@@ -1091,6 +1121,16 @@ app.whenReady().then(async () => {
     await ui(`window.fleet.command('closeTab', ${JSON.stringify(added.pop())})`);
     await waitFor(() => ui(`!state.tabs.some((t) => t.profileId === ${JSON.stringify(lockedId)})`), 'its tab closed');
     assert.equal(await ui(`window.fleet.invoke('newTab')`), null, 'a new tab skips the locked account');
+    // With no account free, a tab without an account still opens: its own session, on a proxy from the pool.
+    const beforePlain = JSON.stringify(await ui(`state.tabs.map((t) => t.id)`));
+    assert.equal(await ui(`document.querySelector('#new-plain-tab').hidden`), false, 'the "+ No profile" button shows while there are accounts');
+    await ui(`document.querySelector('#new-plain-tab').click()`);
+    const plainId = await waitFor(() => ui(`state.tabs.find((t) => !${beforePlain}.includes(t.id))?.id`), 'the "+ No profile" button opens a tab');
+    const plainTab = await waitFor(async () => { const tab = await ui(`state.tabs.find((t) => t.id === ${JSON.stringify(plainId)})`); return tab?.title.startsWith('u-') && tab; }, 'the tab without an account loaded through a pool proxy');
+    assert.equal(plainTab.profileId, null, 'it carries no account');
+    assert.ok(!(await ui(`state.tabs.filter((t) => t.id !== ${JSON.stringify(plainId)}).map((t) => t.title)`)).includes(plainTab.title), 'on a proxy session of its own');
+    await ui(`window.fleet.command('closeTab', ${JSON.stringify(plainId)})`);
+    await waitFor(() => ui(`!state.tabs.some((t) => t.id === ${JSON.stringify(plainId)})`), 'the tab without an account closed');
     await ui(`window.fleet.command('lockAccount', undefined, { profileId: ${JSON.stringify(lockedId)}, locked: false })`);
     await waitFor(() => ui(`!state.lockedAccounts[${JSON.stringify(lockedId)}]`), 'the mark is removed');
     added.push(await ui(`window.fleet.invoke('newTab')`));
@@ -1200,6 +1240,14 @@ app.whenReady().then(async () => {
     assert.equal(popupPreferences.contextIsolation, true, 'popup keeps context isolation');
     assert.equal(popupPreferences.nodeIntegration, false, 'popup cannot access Node');
     await run('closeTab');
+
+    // A page that closes itself (a pay or sign-in popup, once it is done) takes its tab with it.
+    await page.executeJavaScript(`window.open('http://fleet-e2e.example/popup'); 0`, true);
+    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBeforePopups + 1}`), 'second popup opens as a tab');
+    const closing = await waitFor(() => pageViews().map((v) => v.webContents).find((wc) => wc?.getURL().endsWith('/popup') && !wc.isLoading()), 'second popup page');
+    closing.executeJavaScript('window.close()', true).catch(() => {}); // the page is gone before it can answer
+    await waitFor(() => closing.isDestroyed(), 'the popup page closes itself');
+    await waitFor(() => ui(`document.querySelectorAll('.tab').length === ${tabsBeforePopups}`), 'a page that closes itself closes its tab');
 
     // Native APIs apply on reload without replacing the account session or its proxy.
     const nativePixels = `(() => {

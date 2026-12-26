@@ -120,6 +120,7 @@
         <button id="orders-tab" role="tab" aria-selected="false" title="Orders to handle, live from Automatiq" hidden>Orders<span id="orders-count"></span></button>
         <div id="tabs" role="tablist"></div>
         <button id="new-tab" class="icon" title="New tab (Ctrl/⌘ T)" aria-label="New tab">+</button>
+        <button id="new-plain-tab" title="New tab without a profile: its own fresh session, on the next proxy from your list (Ctrl/⌘ Alt T)" hidden>+ No profile</button>
       </nav>
       <div id="toolbar">
         <button data-cmd="back" class="icon" title="Back" aria-label="Back">‹</button>
@@ -329,6 +330,21 @@
         <div id="profile-menu" class="popover-menu" role="menu" hidden></div>
       </section>
 
+      <details id="tab-list">
+        <summary>All tabs <span id="tab-list-count" class="hint"></span></summary>
+        <section>
+          <input id="tab-list-filter" type="search" placeholder="Filter: account, site, title or note" aria-label="Filter the tab list">
+          <select id="tab-list-sort" aria-label="Sort the tab list">
+            <option value="">Sort: tab order</option>
+            <option value="account">Sort: account</option>
+            <option value="site">Sort: site</option>
+            <option value="timer">Sort: timer, soonest first</option>
+            <option value="look">Sort: needs a look first</option>
+          </select>
+          <ul id="tab-list-rows"></ul>
+        </section>
+      </details>
+
       <details id="tab-tools">
         <summary>Tab tools <span class="hint">color · timer · note · quick fill</span></summary>
         <section>
@@ -506,6 +522,7 @@
         <label class="check"><input id="setting-human-input" type="checkbox"><span>Fill forms like a person (safer)<small class="hint">Clicks and types into each field, one tab at a time, so sites don't see a bot. Off: instant fill on every tab, but easier to get flagged.</small></span></label>
         <label class="check"><input id="setting-seat-prices" type="checkbox"><span>Colour Ticketmaster seats by price<small class="hint">Once zoomed in to the seats: cheapest green, dearest red. Sections and resale seats keep Ticketmaster's own colours. A resale seat's details gain a Fan or Broker badge (our best guess, by the scraper's rules). A folded price key in the corner opens with a click. Works on pages you open after changing it.</small></span></label>
         <label class="check"><input id="setting-throttle-bg" type="checkbox"><span>Rest background tabs (saves CPU)<small class="hint">Tabs you aren't looking at pause their animations and slow their timers, as Chrome does. The tab in front and tabs running a playbook always run at full speed.</small></span></label>
+        <label class="check"><input id="setting-alert-sound" type="checkbox"><span>Play a sound for tab alerts<small class="hint">Three tones when a tab's timer ends, or when a tab reaches the address you asked it to watch for (right-click a tab, then Watch for URL).</small></span></label>
         <label class="check"><input id="setting-fresh-start" type="checkbox"><span>Fresh start: log out when a tab closes<small class="hint">An account stays signed in only while one of its tabs is open. Closing its last tab, or closing TabSolo, deletes that account's cookies and logins. Off: logins are kept for next time. Plain tabs always start fresh.</small></span></label>
         <button id="clear-all-data" type="button" class="primary-soft">Clear all sessions and cookies</button>
       </section>
