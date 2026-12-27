@@ -40,7 +40,6 @@ type Env = {
   GRACE_PERIOD_MS: string;
   POLAR_API: string;
   POLAR_PRODUCT_ID: string;
-  POLAR_YEARLY_PRODUCT_ID?: string;
   POLAR_ACCESS_TOKEN: string;
   POLAR_WEBHOOK_SECRET: string;
 };
@@ -265,9 +264,6 @@ const planFor = (seats: number) => (seats > 1 ? 'team' : 'solo');
 const RENEWAL_SLACK_MS = 3 * 24 * 3600_000;
 const LICENSE_KEY = /^TS(-[A-Z2-9]{4}){3}$/;
 
-// The monthly product and, once one is set, the yearly one. In Polar each billing period is its own product.
-const productIds = (env: Env) => [env.POLAR_PRODUCT_ID, env.POLAR_YEARLY_PRODUCT_ID].filter(Boolean) as string[];
-
 async function polar(env: Env, path: string, body: unknown, version?: string): Promise<any> {
   const res = await fetch(env.POLAR_API + path, {
     method: 'POST',
@@ -283,8 +279,7 @@ async function polar(env: Env, path: string, body: unknown, version?: string): P
 async function createCheckout(env: Env, successUrl: (key: string) => string, email?: string): Promise<{ url: string; key: string }> {
   const key = newLicenseKey();
   const checkout = await polar(env, '/v1/checkouts/', {
-    // The first is selected when the page opens; the customer can switch to the other there.
-    products: productIds(env),
+    products: [env.POLAR_PRODUCT_ID],
     // Polar copies this to the subscription, which is how the webhook knows the key and the account.
     metadata: { license_key: key, ...(email && { account_email: email }) },
     customer_email: email,
@@ -367,8 +362,8 @@ app.post('/admin/discount', async (c) => {
       name: `${code}: ${percent}% off`, code, type: 'percentage', basis_points: percent * 100,
       ...(months === 0 ? { duration: 'forever' } : months === 1 ? { duration: 'once' } : { duration: 'repeating', duration_in_months: months }),
       max_redemptions: uses,
-      // Only these products, so a code can't be spent on anything else the organization sells.
-      products: productIds(c.env),
+      // Only this product, so a code can't be spent on anything else the organization sells.
+      products: [c.env.POLAR_PRODUCT_ID],
     });
     return c.json({ ok: true, code: discount.code });
   } catch (error: any) {
@@ -427,7 +422,7 @@ app.post('/webhooks/polar', async (c) => {
   const event = JSON.parse(raw);
   const sub = event.data;
   // Every subscription.* event carries the whole subscription, so they are all handled the same way.
-  if (!String(event.type).startsWith('subscription.') || !productIds(c.env).includes(sub?.product_id)) return c.json({ ok: true, ignored: true }, 202);
+  if (!String(event.type).startsWith('subscription.') || sub?.product_id !== c.env.POLAR_PRODUCT_ID) return c.json({ ok: true, ignored: true }, 202);
 
   const at = Date.parse(event.timestamp);
   const entitled = sub.status === 'active';

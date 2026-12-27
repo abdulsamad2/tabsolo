@@ -1,5 +1,5 @@
 // Self-check for the Polar webhook: signature, license creation, late retries, cancellation. It changes data, so it only runs against a local server:
-//   npx wrangler dev --local --port 8799 --var ADMIN_TOKEN:local-test-token --var POLAR_PRODUCT_ID:prod-test --var POLAR_YEARLY_PRODUCT_ID:prod-test-yearly --var POLAR_WEBHOOK_SECRET:whsec_$(printf local-test-webhook-secret | base64) --var "TOKEN_SIGNING_JWK:$(node -p "JSON.stringify(crypto.generateKeyPairSync('ed25519').privateKey.export({format:'jwk'}))")"
+//   npx wrangler dev --local --port 8799 --var ADMIN_TOKEN:local-test-token --var POLAR_PRODUCT_ID:prod-test --var POLAR_WEBHOOK_SECRET:whsec_$(printf local-test-webhook-secret | base64) --var "TOKEN_SIGNING_JWK:$(node -p "JSON.stringify(crypto.generateKeyPairSync('ed25519').privateKey.export({format:'jwk'}))")"
 //   node check-billing.mjs
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -38,9 +38,6 @@ assert.equal((await send('subscription.created', sub({ status: 'incomplete' }), 
 assert.equal(await licenseFor(sub().id), undefined, 'an unpaid checkout gets no license');
 await send('subscription.created', sub({ id: `other-${run}`, product_id: 'another-product' }), { at: t0 });
 assert.equal(await licenseFor(`other-${run}`), undefined, 'another product gets no license');
-// The yearly product is the same license, paid for a year at a time.
-await send('subscription.created', sub({ id: `year-${run}`, product_id: 'prod-test-yearly', metadata: {}, current_period_end: new Date(periodEnd + 358 * day).toISOString() }), { at: t0 });
-assert.equal((await licenseFor(`year-${run}`)).expires_at, periodEnd + 361 * day, 'a yearly subscription runs to the end of its year plus slack');
 
 await send('subscription.created', sub(), { at: t0 + 1000 });
 let license = await licenseFor(sub().id);
